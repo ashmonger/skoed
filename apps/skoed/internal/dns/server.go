@@ -32,14 +32,17 @@ func (s *swappableHandler) swap(h dns.Handler) {
 type Server struct {
 	cfg     config.DNSConfig
 	wrapper *swappableHandler
+	adm     *Admission // nil: the UDP listeners admit every query
 	servers []*dns.Server
 }
 
-// New creates a Server but does not start any listeners.
-func New(cfg config.DNSConfig, handler *Handler) *Server {
+// New creates a Server but does not start any listeners. When adm is not
+// nil, the UDP listeners admit queries through it.
+func New(cfg config.DNSConfig, handler *Handler, adm *Admission) *Server {
 	return &Server{
 		cfg:     cfg,
 		wrapper: &swappableHandler{current: handler},
+		adm:     adm,
 	}
 }
 
@@ -103,6 +106,10 @@ func (s *Server) Start() error {
 			NotifyStartedFunc: func() {
 				ready <- struct{}{}
 			},
+		}
+		if s.adm != nil && (sp.net == "udp" || sp.net == "udp6") {
+			srv.Handler = &udpHandler{next: s.wrapper, adm: s.adm}
+			srv.DecorateReader = s.adm.decorate
 		}
 
 		mu.Lock()
