@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/skoed/skoed/internal/filter"
 	filterCats "github.com/skoed/skoed/internal/filter/categories"
 	dlog "github.com/skoed/skoed/internal/log"
+	"github.com/skoed/skoed/internal/memlimit"
 	"github.com/skoed/skoed/internal/metrics"
 	"github.com/skoed/skoed/internal/refresh"
 	"github.com/skoed/skoed/internal/upgrade"
@@ -119,6 +122,11 @@ func main() {
 // can call it on `skoed` / `skoed daemon`. Startup errors still
 // log.Fatalf — they're fatal regardless of how we got here.
 func runDaemon(cfgPath string) {
+	// TS-DnsOverloadProtection § 4: without an operator GOMEMLIMIT, the
+	// limit is 80 % of the cgroup memory limit or of MemTotal.
+	memLimit := memlimit.Configure("/", os.Getenv, debug.SetMemoryLimit)
+	log.Printf("runtime: GOMAXPROCS %d, GOMEMLIMIT %s", runtime.GOMAXPROCS(0), memLimit)
+
 	node, m1Snapshot, err := cluster.LoadConfig(cfgPath)
 	if err != nil {
 		log.Fatalf("load config.yaml: %v", err)
