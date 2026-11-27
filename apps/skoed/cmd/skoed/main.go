@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/skoed/skoed/internal/filter"
 	filterCats "github.com/skoed/skoed/internal/filter/categories"
 	dlog "github.com/skoed/skoed/internal/log"
+	"github.com/skoed/skoed/internal/memlimit"
 	"github.com/skoed/skoed/internal/metrics"
 	"github.com/skoed/skoed/internal/refresh"
 	"github.com/skoed/skoed/internal/upgrade"
@@ -119,6 +122,11 @@ func main() {
 // can call it on `skoed` / `skoed daemon`. Startup errors still
 // log.Fatalf — they're fatal regardless of how we got here.
 func runDaemon(cfgPath string) {
+	// TS-DnsOverloadProtection § 4: without an operator GOMEMLIMIT, the
+	// limit is 80 % of the cgroup memory limit or of MemTotal.
+	memLimit := memlimit.Configure("/", os.Getenv, debug.SetMemoryLimit)
+	log.Printf("runtime: GOMAXPROCS %d, GOMEMLIMIT %s", runtime.GOMAXPROCS(0), memLimit)
+
 	node, m1Snapshot, err := cluster.LoadConfig(cfgPath)
 	if err != nil {
 		log.Fatalf("load config.yaml: %v", err)
@@ -365,8 +373,11 @@ func runDaemon(cfgPath string) {
 			}
 			return info
 		},
-		RequireAuth: func() bool { return node.Node.API.Metrics.RequireAuth },
-		AuthOK:      func(r *http.Request) bool { return app != nil && app.CheckBasicAuth(r) },
+		// TS-DnsOverloadProtection § 6.1: read at scrape time, since the
+		// counter is created by dnsServer.Start below.
+		OverloadRefused: func() uint64 { return overloadRefused(&dnsServer) },
+		RequireAuth:     func() bool { return node.Node.API.Metrics.RequireAuth },
+		AuthOK:          func(r *http.Request) bool { return app != nil && app.CheckBasicAuth(r) },
 	})
 
 	rebuildDNS := func(newCfg *config.Config) error {
@@ -765,6 +776,17 @@ func runDaemon(cfgPath string) {
 		log.Fatalf("start dns server: %v", err)
 	}
 	log.Printf("DNS server listening on :%d (mode=%s)", dnsCfg.Listen.Port, dnsCfg.Mode)
+
+	// TS-DnsOverloadProtection § 6.2: one log line per minute while the
+	// node refuses queries for overload.
+	overloadCtx, stopOverloadLog := context.WithCancel(context.Background())
+	defer stopOverloadLog()
+	overloadTicker := time.NewTicker(60 * time.Second)
+	defer overloadTicker.Stop()
+	go metrics.RunOverloadLog(overloadCtx, overloadTicker.C,
+		func() uint64 { return overloadRefused(&dnsServer) },
+		func() int { return overloadCapacityQPS(app) },
+		log.Printf)
 
 	// M26 — block page HTTP server. Started when block_policy="redirect".
 	bpCfg := snap.Filtering.BlockPage
