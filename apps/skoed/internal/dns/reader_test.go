@@ -248,7 +248,9 @@ func TestServerRefusesUDPAboveCapacityNotTCP(t *testing.T) {
 	var h ServerHolder
 	defer h.Shutdown()
 	cfg := dnsCfg(freePort(t))
-	cfg.CapacityQPS = 100
+	const capacity = 100
+	cfg.CapacityQPS = capacity
+	start := time.Now() // before the bucket is created full
 	if _, err := h.Start(boot(cfg, nil)); err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -266,33 +268,47 @@ func TestServerRefusesUDPAboveCapacityNotTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	const sent = 300
-	for i := 0; i < sent; i++ {
-		if _, err := conn.Write(query(t, uint16(i))); err != nil {
-			t.Fatal(err)
-		}
-	}
+	const sent, batch = 300, 20
+
+	// Send in batches and wait for each batch's replies, so neither
+	// socket buffer overflows; the elapsed time is in the bound below.
 	var answered, refused int
 	buf := make([]byte, 512)
-	for answered+refused < sent {
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		n, err := conn.Read(buf)
-		if err != nil {
-			break
+	for i := 0; i < sent; i += batch {
+		for k := i; k < i+batch; k++ {
+			if _, err := conn.Write(query(t, uint16(k))); err != nil {
+				t.Fatal(err)
+			}
 		}
-		m := new(dns.Msg)
-		if err := m.Unpack(buf[:n]); err != nil {
-			t.Fatalf("unpack: %v", err)
-		}
-		switch m.Rcode {
-		case dns.RcodeSuccess:
-			answered++
-		case dns.RcodeRefused:
-			refused++
+		for answered+refused < i+batch {
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			n, err := conn.Read(buf)
+			if err != nil {
+				t.Fatalf("after %d queries sent: %d answered, %d refused, then %v", i+batch, answered, refused, err)
+			}
+			m := new(dns.Msg)
+			if err := m.Unpack(buf[:n]); err != nil {
+				t.Fatalf("unpack: %v", err)
+			}
+			switch m.Rcode {
+			case dns.RcodeSuccess:
+				answered++
+			case dns.RcodeRefused:
+				refused++
+			}
 		}
 	}
-	if answered < 100 || answered > 110 || refused == 0 {
-		t.Fatalf("UDP: %d answered, %d refused of %d at C=100; want about 100 answered and the rest refused", answered, refused, sent)
+	// The bucket starts full (C tokens) and earns C per second from Start
+	// until the server has read the last query, which is before its reply
+	// was read here.
+	maxAdmitted := capacity + int(time.Since(start).Seconds()*capacity) + 1
+	if maxAdmitted >= sent {
+		t.Fatalf("the run took too long (up to %d admissible of %d sent; %d answered, %d refused); it does not test admission",
+			maxAdmitted, sent, answered, refused)
+	}
+	if answered < capacity || answered > maxAdmitted || refused == 0 {
+		t.Fatalf("UDP: %d answered, %d refused of %d at C=%d; want %d to %d answered and the rest refused",
+			answered, refused, sent, capacity, capacity, maxAdmitted)
 	}
 	if got := h.OverloadRefused(); got < uint64(refused) {
 		t.Fatalf("OverloadRefused = %d; want at least the %d REFUSED received", got, refused)

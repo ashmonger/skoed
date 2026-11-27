@@ -105,6 +105,19 @@ func TestTokenBucketSetRateKeepsLevelAndClamps(t *testing.T) {
 	}
 }
 
+func TestTokenBucketLateClockReadNotCreditedTwice(t *testing.T) {
+	b := newTokenBucket(1000)
+	for b.allowAt(0) {
+	}
+	ms := second / 1000
+	b.allowAt(100 * ms) // +100 tokens, takes one
+	b.allowAt(50 * ms)  // clock read before the previous call took the lock
+	b.setRateAt(1000, 100*ms)
+	if got := b.level / second; got != 98 {
+		t.Fatalf("level = %d tokens; want 98 (the 50 ms between the two reads credited once)", got)
+	}
+}
+
 func TestTokenBucketAllowUsesClock(t *testing.T) {
 	b := newTokenBucket(100)
 	n := 0

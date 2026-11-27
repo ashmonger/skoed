@@ -60,8 +60,11 @@ func (b *tokenBucket) setRateAt(rate int, now int64) {
 
 // refill adds the tokens earned since the last refill. Elapsed time is
 // capped at one second, which refills the bucket and keeps elapsed ×
-// rate within int64. Callers hold mu.
+// rate within int64. A caller that read the clock before another one
+// took the lock can pass a now earlier than last; last never moves
+// backwards, so that time is not credited twice. Callers hold mu.
 func (b *tokenBucket) refill(now int64) {
+	now = max(now, b.last)
 	elapsed := min(now-b.last, nanoToken)
 	b.last = now
 	if elapsed > 0 {
