@@ -373,8 +373,11 @@ func runDaemon(cfgPath string) {
 			}
 			return info
 		},
-		RequireAuth: func() bool { return node.Node.API.Metrics.RequireAuth },
-		AuthOK:      func(r *http.Request) bool { return app != nil && app.CheckBasicAuth(r) },
+		// TS-DnsOverloadProtection § 6.1: read at scrape time, since the
+		// counter is created by dnsServer.Start below.
+		OverloadRefused: func() uint64 { return overloadRefused(&dnsServer) },
+		RequireAuth:     func() bool { return node.Node.API.Metrics.RequireAuth },
+		AuthOK:          func(r *http.Request) bool { return app != nil && app.CheckBasicAuth(r) },
 	})
 
 	rebuildDNS := func(newCfg *config.Config) error {
@@ -773,6 +776,17 @@ func runDaemon(cfgPath string) {
 		log.Fatalf("start dns server: %v", err)
 	}
 	log.Printf("DNS server listening on :%d (mode=%s)", dnsCfg.Listen.Port, dnsCfg.Mode)
+
+	// TS-DnsOverloadProtection § 6.2: one log line per minute while the
+	// node refuses queries for overload.
+	overloadCtx, stopOverloadLog := context.WithCancel(context.Background())
+	defer stopOverloadLog()
+	overloadTicker := time.NewTicker(60 * time.Second)
+	defer overloadTicker.Stop()
+	go metrics.RunOverloadLog(overloadCtx, overloadTicker.C,
+		func() uint64 { return overloadRefused(&dnsServer) },
+		func() int { return overloadCapacityQPS(app) },
+		log.Printf)
 
 	// M26 — block page HTTP server. Started when block_policy="redirect".
 	bpCfg := snap.Filtering.BlockPage
