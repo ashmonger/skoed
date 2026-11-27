@@ -146,7 +146,7 @@ check of `serveUDP` and the reader's own `SetReadDeadline`, the reader
 overwrites it, and the refusal loop goes on until its own deadline:
 now + 2 s (`dnsTimeout`, since skoed sets no `ReadTimeout`). So
 `Shutdown`, and the listener restart of `Rebuild`, can be delayed by at
-most 2 s; miekg/dns's default reader has the same window.
+most 2 s.
 
 A packet with QR = 1 is dropped in the reader, which is what miekg/dns
 does today (`defaultMsgAcceptFunc` returns `MsgIgnore`), without
@@ -409,9 +409,10 @@ and exceeds it only by responses lost on the way back
 
 ### 6.2 Log line
 
-A goroutine started with the `Admission` reads the counter every 60 s
-(`time.Ticker`). When it increased since the previous tick, it logs one
-line with the standard logger (stderr, the journal under systemd):
+A goroutine, started in `main` right after `ServerHolder.Start`, reads
+the counter every 60 s (`time.Ticker`). When it increased since the
+previous tick, it logs one line with the standard logger (stderr, the
+journal under systemd):
 
 ```
 dns: overloaded: refused 61234 queries in the last 60 s (DNS capacity 2000 queries per second)
