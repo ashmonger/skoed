@@ -143,6 +143,11 @@ export interface DNSConfig {
   upstream_timeout_seconds: number
   trusted_subnets?: string[]
   cache: { enabled: boolean; max_entries: number }
+  // TS-DnsOverloadProtection § 7: 0 = follow capacity_qps_default.
+  capacity_qps?: number
+  // Read-only, returned by GET and PATCH /api/v1/settings.
+  capacity_qps_effective?: number
+  capacity_qps_default?: number
 }
 
 export interface AuthSettings {

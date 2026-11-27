@@ -134,6 +134,20 @@
                    :disabled="!dnsForm.cacheEnabled"
                    @input="markDnsDirty" />
           </div>
+          <!-- TS-DnsOverloadProtection § 7.1: empty = follow the shipped default. -->
+          <div>
+            <label class="label" for="dns-capacity">DNS capacity (queries per second)</label>
+            <input id="dns-capacity"
+                   v-model="dnsForm.capacity"
+                   type="number" min="100" max="1000000" step="1"
+                   class="input"
+                   :placeholder="capacityDefault"
+                   @input="markDnsDirty" />
+            <p class="text-xs text-fg-muted mt-1">
+              Default: {{ capacityDefault }}. Queries above it receive REFUSED.
+            </p>
+            <p v-if="capacityError" class="text-xs text-danger mt-1">{{ capacityError }}</p>
+          </div>
         </div>
 
         <!-- M4.7 — DNS cache stats + purge button -->
@@ -603,7 +617,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import {
   ArchiveBoxIcon, ClipboardDocumentListIcon, DocumentTextIcon, GlobeAltIcon,
   ShieldCheckIcon,
@@ -636,6 +650,8 @@ interface DnsForm {
   timeout: number
   cacheEnabled: boolean
   cacheMax: number
+  // Empty string when the cluster follows the shipped default (stored 0).
+  capacity: string | number
 }
 
 interface FilteringForm {
@@ -650,7 +666,7 @@ interface QueryLogForm {
 const dnsForm = reactive<DnsForm>({
   mode: 'forwarding', upstreamsText: '', trustedText: '',
   routes: [],
-  timeout: 5, cacheEnabled: true, cacheMax: 10000,
+  timeout: 5, cacheEnabled: true, cacheMax: 10000, capacity: '',
 })
 const filteringForm = reactive<FilteringForm>({ policy: 'nxdomain' })
 const queryLogForm = reactive<QueryLogForm>({ maxEntries: 10000, retentionDays: 30 })
@@ -664,6 +680,8 @@ const filteringSaving = ref(false)
 const queryLogSaving = ref(false)
 
 const dnsError = ref('')
+const capacityError = ref('')
+const capacityDefault = computed(() => String(settings.value?.dns.capacity_qps_default ?? ''))
 const filteringError = ref('')
 const queryLogError = ref('')
 
@@ -750,6 +768,7 @@ function applySettings(s: Settings) {
   dnsForm.timeout = s.dns.upstream_timeout_seconds
   dnsForm.cacheEnabled = s.dns.cache.enabled
   dnsForm.cacheMax = s.dns.cache.max_entries
+  dnsForm.capacity = s.dns.capacity_qps ? s.dns.capacity_qps : ''
   dnsDirty.value = false
 
   // Filtering form
@@ -791,6 +810,7 @@ function markSessionTimeoutDirty() { sessionTimeoutDirty.value = true }
 async function saveDns() {
   if (!settings.value) return
   dnsError.value = ''
+  capacityError.value = ''
   dnsSaving.value = true
   try {
     const current = settings.value.dns
@@ -804,6 +824,8 @@ async function saveDns() {
         enabled: dnsForm.cacheEnabled,
         max_entries: dnsForm.cacheMax,
       },
+      // An empty field sends 0, so the cluster keeps following the default.
+      capacity_qps: dnsForm.capacity === '' ? 0 : Number(dnsForm.capacity),
     }
     if (dnsForm.mode === 'forwarding') {
       dns.upstream_resolvers = parseLines(dnsForm.upstreamsText)
@@ -817,7 +839,12 @@ async function saveDns() {
     applySettings(updated)
     flashSaved(dnsSavedAt)
   } catch (err) {
-    dnsError.value = errMsg(err, 'Failed to save DNS settings')
+    const msg = errMsg(err, 'Failed to save DNS settings')
+    if (msg.includes('dns.capacity_qps')) {
+      capacityError.value = msg
+    } else {
+      dnsError.value = msg
+    }
   } finally {
     dnsSaving.value = false
   }
