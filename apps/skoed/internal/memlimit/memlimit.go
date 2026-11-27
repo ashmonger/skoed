@@ -10,6 +10,7 @@ package memlimit
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -29,7 +30,12 @@ type Setting struct {
 	Source string // SourceCgroup, SourceMeminfo, SourceEnvironment, or "" when no limit was set
 }
 
+// String completes the startup log line "GOMEMLIMIT %s".
 func (s Setting) String() string {
+	if s.Bytes == math.MaxInt64 {
+		// The runtime's "no limit", e.g. GOMEMLIMIT=off.
+		return "off (no limit, set by the GOMEMLIMIT environment variable)"
+	}
 	mib := s.Bytes >> 20
 	switch s.Source {
 	case SourceCgroup:

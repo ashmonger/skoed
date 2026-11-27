@@ -1,6 +1,7 @@
 package memlimit
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -254,6 +255,24 @@ func TestConfigure(t *testing.T) {
 		}
 	})
 
+	t.Run("operator GOMEMLIMIT=off is reported as off", func(t *testing.T) {
+		r := &recorder{current: math.MaxInt64}
+		env := func(k string) string {
+			if k == "GOMEMLIMIT" {
+				return "off"
+			}
+			return ""
+		}
+		got := Configure(root, env, r.setLimit)
+		if len(r.set) != 0 {
+			t.Fatalf("SetMemoryLimit called with %v; want no change", r.set)
+		}
+		want := "off (no limit, set by the GOMEMLIMIT environment variable)"
+		if got.String() != want {
+			t.Errorf("Configure().String() = %q, want %q", got.String(), want)
+		}
+	})
+
 	t.Run("nothing readable: limit not set", func(t *testing.T) {
 		r := &recorder{current: 1<<63 - 1}
 		got := Configure(t.TempDir(), func(string) string { return "" }, r.setLimit)
@@ -274,6 +293,7 @@ func TestSettingString(t *testing.T) {
 		{Setting{Bytes: 858993459, Source: SourceCgroup}, "858993459 bytes (819 MiB, 80 % of the cgroup memory limit)"},
 		{Setting{Bytes: 3435973836, Source: SourceMeminfo}, "3435973836 bytes (3276 MiB, 80 % of MemTotal)"},
 		{Setting{Bytes: 536870912, Source: SourceEnvironment}, "536870912 bytes (512 MiB, set by the GOMEMLIMIT environment variable)"},
+		{Setting{Bytes: math.MaxInt64, Source: SourceEnvironment}, "off (no limit, set by the GOMEMLIMIT environment variable)"},
 		{Setting{}, "not set (no memory limit found)"},
 	}
 	for _, tc := range tests {
