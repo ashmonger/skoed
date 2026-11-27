@@ -138,13 +138,13 @@
           <div>
             <label class="label" for="dns-capacity">DNS capacity (queries per second)</label>
             <input id="dns-capacity"
-                   v-model="dnsForm.capacity"
+                   v-model.number="dnsForm.capacity"
                    type="number" min="100" max="1000000" step="1"
                    class="input"
                    :placeholder="capacityDefault"
                    @input="markDnsDirty" />
             <p class="text-xs text-fg-muted mt-1">
-              Default: {{ capacityDefault }}. Queries above it receive REFUSED.
+              Default: {{ capacityDefault }}
             </p>
             <p v-if="capacityError" class="text-xs text-danger mt-1">{{ capacityError }}</p>
           </div>
