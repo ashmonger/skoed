@@ -183,6 +183,21 @@ type shadowDNSConfig struct {
 	UpstreamTimeout   int                   `yaml:"upstream_timeout_seconds,omitempty"`
 	TrustedSubnets    []string              `yaml:"trusted_subnets,omitempty"`
 	Cache             config.CacheConfig    `yaml:"cache"`
+	CapacityQPS       int                   `yaml:"capacity_qps,omitempty"`
+}
+
+// newShadowDNSConfig returns the shadow shape of the replicated DNS settings.
+func newShadowDNSConfig(d config.DNSConfig) shadowDNSConfig {
+	return shadowDNSConfig{
+		Mode:              d.Mode,
+		DNSSECMode:        d.DNSSECMode,
+		UpstreamResolvers: d.UpstreamResolvers,
+		UpstreamRoutes:    d.UpstreamRoutes,
+		UpstreamTimeout:   d.UpstreamTimeout,
+		TrustedSubnets:    d.TrustedSubnets,
+		Cache:             d.Cache,
+		CapacityQPS:       d.CapacityQPS,
+	}
 }
 
 // clusterSections mirrors the cluster-replicated fields of *config.Config.
@@ -235,15 +250,7 @@ func (w *ShadowWriter) snapshotAndWrite() error {
 		SchemaVersion: 1,
 		Node:          node.Node,
 		clusterSections: clusterSections{
-			DNS: shadowDNSConfig{
-				Mode:              snap.DNS.Mode,
-				DNSSECMode:        snap.DNS.DNSSECMode,
-				UpstreamResolvers: snap.DNS.UpstreamResolvers,
-				UpstreamRoutes:    snap.DNS.UpstreamRoutes,
-				UpstreamTimeout:   snap.DNS.UpstreamTimeout,
-				TrustedSubnets:    snap.DNS.TrustedSubnets,
-				Cache:             snap.DNS.Cache,
-			},
+			DNS:              newShadowDNSConfig(snap.DNS),
 			Filtering:        filtering,
 			LocalDNS:         snap.LocalDNS,
 			QueryLog:         snap.QueryLog,
