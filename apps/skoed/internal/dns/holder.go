@@ -27,15 +27,6 @@ type ServerHolder struct {
 	adm atomic.Pointer[Admission]
 }
 
-// capacityQPS returns the DNS capacity the node applies: the configured
-// value, or the shipped default when it is 0.
-func capacityQPS(cfg config.DNSConfig) int {
-	if cfg.CapacityQPS != 0 {
-		return cfg.CapacityQPS
-	}
-	return config.DefaultDNSCapacityQPS
-}
-
 // OverloadRefused returns the number of plain-DNS UDP queries refused
 // for overload since the process started, or 0 before Start.
 func (h *ServerHolder) OverloadRefused() uint64 {
@@ -65,10 +56,10 @@ func (h *ServerHolder) Start(build BootBuilder) (config.DNSConfig, error) {
 	}
 	adm := h.adm.Load()
 	if adm == nil {
-		adm = NewAdmission(capacityQPS(cfg))
+		adm = NewAdmission(cfg.EffectiveCapacityQPS())
 		h.adm.Store(adm)
 	} else {
-		adm.SetRate(capacityQPS(cfg))
+		adm.SetRate(cfg.EffectiveCapacityQPS())
 	}
 	srv := New(cfg, handler, adm)
 	if err := srv.Start(); err != nil {
@@ -87,7 +78,7 @@ func (h *ServerHolder) Rebuild(cfg config.DNSConfig, handler *Handler) error {
 	if h.srv == nil {
 		return nil
 	}
-	h.adm.Load().SetRate(capacityQPS(cfg))
+	h.adm.Load().SetRate(cfg.EffectiveCapacityQPS())
 	if !h.srv.ListenCfgChanged(cfg) {
 		h.srv.UpdateHandler(handler)
 		return nil
