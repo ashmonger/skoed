@@ -15,7 +15,7 @@ import (
 
 // settingsResponse is the JSON shape returned by GET /api/v1/settings.
 type settingsResponse struct {
-	DNS           config.DNSConfig      `json:"dns"`
+	DNS           dnsSettingsResp       `json:"dns"`
 	Filtering     filteringSettings     `json:"filtering"`
 	QueryLog      config.QueryLogConfig `json:"query_log"`
 	DNSCryptStamp string                `json:"dnscrypt_stamp,omitempty"` // M8: sdns:// URI
@@ -23,6 +23,23 @@ type settingsResponse struct {
 	TLS *tlsSettingsResp `json:"tls,omitempty"`
 	// M34.5: session timeout settings.
 	Auth authSettingsResp `json:"auth"`
+}
+
+// dnsSettingsResp is the dns sub-object in the settings response: the
+// stored DNS settings plus the read-only DNS capacity values
+// (TS-DnsOverloadProtection § 7).
+type dnsSettingsResp struct {
+	config.DNSConfig
+	CapacityQPSEffective int `json:"capacity_qps_effective"`
+	CapacityQPSDefault   int `json:"capacity_qps_default"`
+}
+
+func newDNSSettingsResp(d config.DNSConfig) dnsSettingsResp {
+	return dnsSettingsResp{
+		DNSConfig:            d,
+		CapacityQPSEffective: d.EffectiveCapacityQPS(),
+		CapacityQPSDefault:   config.DefaultDNSCapacityQPS,
+	}
 }
 
 // authSettingsResp is the auth sub-object in the settings response.
@@ -54,7 +71,7 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		sessionTimeout = 28800 // 8-hour default
 	}
 	resp := settingsResponse{
-		DNS: cfg.DNS,
+		DNS: newDNSSettingsResp(cfg.DNS),
 		Filtering: filteringSettings{
 			BlockPolicy: cfg.Filtering.BlockPolicy,
 		},
@@ -129,6 +146,7 @@ type dnsPatch struct {
 	UpstreamTimeout   *int                  `json:"upstream_timeout_seconds"`
 	TrustedSubnets    []string              `json:"trusted_subnets"`
 	Cache             *config.CacheConfig   `json:"cache"`
+	CapacityQPS       *int                  `json:"capacity_qps"`
 }
 
 type filteringPatch struct {
@@ -209,6 +227,13 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 				cfg.DNS.Cache = *d.Cache
 				rebuildDNS = true
 			}
+			if d.CapacityQPS != nil {
+				if err := config.ValidateCapacityQPS(*d.CapacityQPS); err != nil {
+					return &validationError{err.Error()}
+				}
+				cfg.DNS.CapacityQPS = *d.CapacityQPS
+				rebuildDNS = true
+			}
 		}
 		if patch.Filtering != nil {
 			f := patch.Filtering
@@ -281,7 +306,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	cfg := h.app.GetCfg()
 	resp := settingsResponse{
-		DNS: cfg.DNS,
+		DNS: newDNSSettingsResp(cfg.DNS),
 		Filtering: filteringSettings{
 			BlockPolicy: cfg.Filtering.BlockPolicy,
 		},
