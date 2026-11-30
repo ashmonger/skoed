@@ -152,3 +152,6 @@ None.
 
 - **Q**: DNS overload protection — are the 8 acceptance tests (tests/acceptance/dns_overload_protection_test.go, capacity 200 qps, 1-minute runs, shared `skoed/dnsload/loadgen` client, own CI job `acceptance-overload`) validated, including the checks beyond the scenario text (at least one REFUSED in FS-DnsOverloadRefusesExcess and FS-DnsOverloadVisibleToAdministrator, run-validity checks in FS-DnsOverloadRecoversWhenLoadDrops and FS-DnsOverloadFilteringKept, a test fails if the node under load exits)?
   **A**: Yes, validated. — UoR, 2026-11-27
+
+- **Q**: DNS overload acceptance tests — FS-DnsOverloadFilteringKept is fragile (0 NXDOMAIN out of 1,000 in one run, 63 in another) because the tracker and background loads send on the same time grid and admission has no per-client fairness, so each tracker query arrives at the same instant as a background query that usually takes the token. How should the test avoid it?
+  **A**: Start the tracker load half a background slot after its 2 s lead: 1.25 ms = 1/(2 × 400 queries per second), derived from the background rate, so the tracker queries fall halfway between two background queries; the pass criteria are unchanged. The first approval (2026-11-27) said 5 ms, half the tracker's own slot, which still falls on the 2.5 ms background slots. — UoR, 2026-11-30

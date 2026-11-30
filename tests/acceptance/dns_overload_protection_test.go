@@ -404,17 +404,25 @@ func TestDnsOverloadFilteringKept(t *testing.T) {
 	// tracker queries, so they all arrive while the node is overloaded.
 	// Both runs are aligned on start.
 	const lead = 2 * time.Second
+	const backgroundRate = 2 * overloadCapacity
+	// Both runs send on the same time grid, and admission has no
+	// per-client fairness: a tracker query sent at the same instant as a
+	// background query usually lost the token to it. Starting the tracker
+	// half a background slot later (1.25 ms at 400 queries per second)
+	// puts its queries halfway between two background queries (UoR,
+	// 2026-11-27 and 2026-11-30).
+	const halfBackgroundSlot = time.Second / (2 * backgroundRate)
 	start := time.Now()
 	var background *loadRun
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		background = runDNSLoad(t, node.DNSAddr,
-			[]loadPhase{{Rate: 2 * overloadCapacity, Duration: lead + 12*time.Second}}, oc.names.mix(),
+			[]loadPhase{{Rate: backgroundRate, Duration: lead + 12*time.Second}}, oc.names.mix(),
 			loadOptions{Start: start})
 	})
 	tracker := runDNSLoad(t, node.DNSAddr, []loadPhase{{Rate: 100, Duration: 10 * time.Second}},
 		loadgen.SourceFunc(func(int64) (string, loadgen.Kind) { return overloadBlockedName, loadgen.KindBlocked }),
-		loadOptions{Start: start.Add(lead), Records: true})
+		loadOptions{Start: start.Add(lead + halfBackgroundSlot), Records: true})
 	wg.Wait()
 	t.Logf("background: %s", background.all())
 	checkStillRunning(t, node)
