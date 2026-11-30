@@ -290,6 +290,18 @@ resources:
     memory: 256Mi
 ```
 
+skoed sets the Go memory limit (`GOMEMLIMIT`) at start to 80 % of the
+smaller of the cgroup memory limit and `MemTotal` from `/proc/meminfo`,
+so the garbage collector runs harder before the limit is reached. It
+logs the value and its source on startup:
+
+```
+runtime: GOMAXPROCS 2, GOMEMLIMIT 1717986918 bytes (1638 MiB, 80 % of MemTotal)
+```
+
+To use another value, set the `GOMEMLIMIT` environment variable (e.g.
+`GOMEMLIMIT=400MiB`); skoed then keeps it as is.
+
 Review logs immediately before the restart for the specific error:
 
 ```bash

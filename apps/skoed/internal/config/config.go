@@ -250,6 +250,41 @@ type DNSConfig struct {
 	UpstreamTimeout   int             `yaml:"upstream_timeout_seconds"     json:"upstream_timeout_seconds"`
 	TrustedSubnets    []string        `yaml:"trusted_subnets,omitempty"    json:"trusted_subnets,omitempty"`
 	Cache             CacheConfig     `yaml:"cache"                        json:"cache"`
+	// CapacityQPS is the DNS capacity of each node in queries per second
+	// (TS-DnsOverloadProtection § 2.1). 0 means not set: the node follows
+	// DefaultDNSCapacityQPS. Always present in JSON so a stored 0 is
+	// returned as 0.
+	CapacityQPS int `yaml:"capacity_qps,omitempty" json:"capacity_qps"`
+}
+
+// DefaultDNSCapacityQPS is the shipped DNS capacity, used while
+// dns.capacity_qps is 0. Provisional until measured on the bench of
+// TS-DnsOverloadProtection § 9.
+const DefaultDNSCapacityQPS = 10000
+
+// Bounds of a dns.capacity_qps set by the administrator.
+const (
+	MinDNSCapacityQPS = 100
+	MaxDNSCapacityQPS = 1000000
+)
+
+// EffectiveCapacityQPS returns the DNS capacity the node applies: the
+// stored value, or DefaultDNSCapacityQPS when it is 0.
+func (d DNSConfig) EffectiveCapacityQPS() int {
+	if d.CapacityQPS == 0 {
+		return DefaultDNSCapacityQPS
+	}
+	return d.CapacityQPS
+}
+
+// ValidateCapacityQPS checks a dns.capacity_qps value: 0, or between
+// MinDNSCapacityQPS and MaxDNSCapacityQPS.
+func ValidateCapacityQPS(qps int) error {
+	if qps != 0 && (qps < MinDNSCapacityQPS || qps > MaxDNSCapacityQPS) {
+		return fmt.Errorf("dns.capacity_qps must be 0 (default) or between %d and %d",
+			MinDNSCapacityQPS, MaxDNSCapacityQPS)
+	}
+	return nil
 }
 
 type ListenConfig struct {
@@ -496,6 +531,9 @@ func (c *Config) Validate() error {
 		if err := ValidateUpstreamRoute(r); err != nil {
 			return fmt.Errorf("dns.upstream_routes[%d]: %w", i, err)
 		}
+	}
+	if err := ValidateCapacityQPS(c.DNS.CapacityQPS); err != nil {
+		return err
 	}
 	return nil
 }

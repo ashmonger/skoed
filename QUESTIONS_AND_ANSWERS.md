@@ -128,3 +128,30 @@ None.
 
 - **Q**: DNS overload protection — is the functional specification (specs/functional/dns-overload-protection.feature) validated, and is it the next feature to implement?
   **A**: Yes: "add the overload protection", for the next release (v0.6.0). The startup readiness specification stays pending. — UoR, 2026-11-27
+
+- **Q**: DNS overload technical spec — should the admitted queries in flight be capped, since with a slow upstream C × the upstream timeout goroutines wait?
+  **A**: Yes, a fixed cap of 4,096 admitted queries in flight, not a setting; above it the node sends REFUSED and counts it with the other overload refusals. — UoR, 2026-11-27
+
+- **Q**: DNS overload technical spec — does a cluster that never set the DNS capacity follow the shipped default when a release changes it?
+  **A**: Yes. A stored 0 means "follow the shipped default"; the DNS settings show the stored, effective and default values. — UoR, 2026-11-27
+
+- **Q**: DNS overload technical spec — how long do the scenarios run in CI?
+  **A**: All eight FSIDs at C = 200, with the 15-minute and 5-minute runs cut to 1 minute; the full-length runs at the default C come from the bench and are kept as demo evidence. — UoR, 2026-11-27
+
+- **Q**: DNS overload technical spec — does the web UI show the DNS capacity?
+  **A**: Yes, a "DNS capacity (queries per second)" field on the DNS settings page. — UoR, 2026-11-27
+
+- **Q**: DNS overload technical spec — the perf host bench shares CPU between the load generator and two nodes, unlike the Background; is it accepted?
+  **A**: Yes. Measure on the perf host with the node under test pinned to 2 physical cores, the load generator and Knot on the other 2 with the other nodes, and record the deviation with each result. — UoR, 2026-11-27
+
+- **Q**: DNS overload protection — is the technical specification TS-DnsOverloadProtection (specs/technical/dns-overload-protection.md) validated?
+  **A**: Yes, with the recommended answers to its five open questions. — UoR, 2026-11-27
+
+- **Q**: DNS overload acceptance tests — D-3 cuts the 5-minute phases to 1 minute; does that include the 5 minutes in which the memory must come back after the load drops (FS-DnsOverloadRecoversWhenLoadDrops), given that the Go runtime can take longer than 1 minute to return freed memory?
+  **A**: Yes, D-3 applies literally: in CI the memory must be back within 50 MB 1 minute after the drop. The full 5-minute window is checked by the bench run on the perf host. — UoR, 2026-11-27
+
+- **Q**: DNS overload protection — are the 8 acceptance tests (tests/acceptance/dns_overload_protection_test.go, capacity 200 qps, 1-minute runs, shared `skoed/dnsload/loadgen` client, own CI job `acceptance-overload`) validated, including the checks beyond the scenario text (at least one REFUSED in FS-DnsOverloadRefusesExcess and FS-DnsOverloadVisibleToAdministrator, run-validity checks in FS-DnsOverloadRecoversWhenLoadDrops and FS-DnsOverloadFilteringKept, a test fails if the node under load exits)?
+  **A**: Yes, validated. — UoR, 2026-11-27
+
+- **Q**: DNS overload acceptance tests — FS-DnsOverloadFilteringKept is fragile (0 NXDOMAIN out of 1,000 in one run, 63 in another) because the tracker and background loads send on the same time grid and admission has no per-client fairness, so each tracker query arrives at the same instant as a background query that usually takes the token. How should the test avoid it?
+  **A**: Start the tracker load half a background slot after its 2 s lead: 1.25 ms = 1/(2 × 400 queries per second), derived from the background rate, so the tracker queries fall halfway between two background queries; the pass criteria are unchanged. The first approval (2026-11-27) said 5 ms, half the tracker's own slot, which still falls on the 2.5 ms background slots. — UoR, 2026-11-30

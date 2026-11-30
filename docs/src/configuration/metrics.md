@@ -46,6 +46,7 @@ API, run a reverse proxy in front of skoed.
 | `skoed_dns_queries_total` | Counter | `outcome`, `transport` | Queries answered, by outcome and transport |
 | `skoed_dns_query_duration_seconds` | Histogram | `outcome` | Wall-clock query latency |
 | `skoed_device_new_dropped_total` | Counter | — | Client IPs not checked for `device.new` because the queue was full (retried on a later query) |
+| `skoed_dns_overload_refused_total` | Counter | — | Queries refused on the plain UDP listeners because the node was above its DNS capacity or had 4096 queries in flight. Refused queries are not counted in `skoed_dns_queries_total`. While it grows, the node also logs `dns: overloaded: refused N queries in the last 60 s (DNS capacity C queries per second)` once per minute. |
 
 `outcome` values: `forwarded`, `blocked`, `cached`, `local`
 

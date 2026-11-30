@@ -169,6 +169,10 @@ type Options struct {
 	Dhcp          DhcpStatusFunc        // optional: nil disables every dhcp_* series
 	Blocklists    BlocklistStatusFunc   // optional: nil disables every blocklist_* series
 	DohResolvers  DohResolverStatusFunc // optional: nil disables every doh_resolver_* series
+	// OverloadRefused returns the number of queries refused for overload
+	// since process start (TS-DnsOverloadProtection § 6.1). Read at
+	// scrape time; nil, or a func returning 0, exposes the series at 0.
+	OverloadRefused func() uint64
 	RequireAuth   func() bool           // required; returns the live value of node.api.metrics.require_auth
 	AuthOK        func(r *http.Request) bool
 }
@@ -242,6 +246,10 @@ func New(opts Options) *Metrics {
 	// still surfaces 0 / max_entries 0 so PromQL queries don't go
 	// missing-series.
 	reg.MustRegister(&cacheCollector{stats: opts.CacheStats})
+
+	// Always registered, so the series is at 0 before the first refusal
+	// and before the DNS server starts.
+	reg.MustRegister(&overloadCollector{refused: opts.OverloadRefused})
 
 	// Cluster — always present; single-node nodes report
 	// members=1 reachable_members=1 leader=1.

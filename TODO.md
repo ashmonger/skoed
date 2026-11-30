@@ -610,9 +610,16 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
   rejoin or a restart), so blocked names resolve for a few seconds
 - [x] Specs — DNS overload protection: functional spec validated by the
   UoR — 2026-11-27
-- [ ] DNS overload protection (v0.6.0): technical spec, then acceptance
-  tests, implementation, default capacity measured on 2 cores / 2 GB
-  (branch `feature/dns-overload-protection`)
+- [ ] DNS overload protection (v0.6.0): technical spec and the 8
+  acceptance tests (`tests/acceptance/dns_overload_protection_test.go`,
+  CI job `acceptance-overload`) validated by the UoR — 2026-11-27;
+  `tools/dnsload` done; next implementation, then default capacity
+  measured on 2 cores / 2 GB (branch `feature/dns-overload-protection`)
+- [ ] Stats — each flush within an hour (every 60 s) overwrites the stored
+  hourly aggregate: `CmdStatsCommitHour` does a `Put` on (node,
+  hourStart), so the stored hour holds only the last flush window's
+  counts, not the whole hour (found while fixing the aggregator crash,
+  2026-11-27); needs a UoR decision
 - [ ] Specs — DNS startup readiness: decisions validated 2026-11-27,
   functional spec awaiting final UoR validation
 - [ ] Raft — each `local-dns` write adds 45–56 KB to the Raft log and writes
@@ -633,6 +640,9 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
 - [ ] Tests — flaky under full-suite load: TestClientDohStatusEndpointShape,
   TestDotAppliesFilter (query log read right after the query),
   TestLeaseReplLeasesEndpointExposesSnapshot (login within 2 min)
+- [ ] Tools — tools/traceability/traceability_check.sh only recognizes
+  JS-style it(/test(; every Go acceptance test shows TODO_ONLY, so the
+  check reports 0 OK and exits 1 (CI does not run it)
 - [x] M50 — refactoring phase (3 commits up to 7f4150b), full suite again:
   599 pass, 1 known flake (passes 3/3 alone), `-race` clean — 2026-11-25
 - [x] M50 — real-environment validation on a Proxmox 3-node cluster:
