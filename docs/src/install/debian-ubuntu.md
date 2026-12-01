@@ -14,7 +14,7 @@ curl -fsSLO "https://github.com/skoed/skoed/releases/download/v${VERSION}/skoed_
 # Install (apt auto-resolves the adduser dependency).
 sudo apt install -y "./skoed_${VERSION}_${ARCH}.deb"
 
-# Enable + start.
+# Edit /etc/skoed/config.yaml first, then enable + start.
 sudo systemctl enable --now skoed
 sudo systemctl status skoed --no-pager
 ```
@@ -47,9 +47,11 @@ sudo apt install -y ./skoed_<new-version>_${ARCH}.deb
 From 0.5.3 on, the upgrade restarts skoed on the new binary if the
 service is enabled; a disabled service stays stopped.
 
-Up to 0.5.2, the package disables the service on every upgrade, so it
-does not start again after a reboot. After an upgrade from 0.5.2 or an
-earlier version, including the upgrade to 0.5.3, run once:
+Up to 0.5.2, the package stops and disables the service on every
+upgrade: the node is down at once, and the service does not start again
+after a reboot. The upgrade from 0.5.2 or an earlier version, including
+the upgrade to 0.5.3, still runs the old package's removal script, so
+run this right after it:
 
 ```sh
 sudo systemctl enable --now skoed

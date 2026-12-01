@@ -27,11 +27,12 @@ The chain, in `packaging/scripts/`:
    gets a running node that does not come back after the next reboot.
 
 `prerm.sh` has this shape since the Debian package was added in b56612c
-(M5.5, 2026-06-08); the first release with it is v0.1.0, so every
-`.deb` upgrade to a version up to 0.5.2 has the defect. The `.apk` is
-built from the same scripts but is not affected: an apk upgrade runs
-none of them, and on a host without `/run/systemd/system` they skip
-systemd. The Docker image and the Helm chart do not use them.
+(M5.5, 2026-06-08); the first release with it is v0.1.0. dpkg runs the
+`prerm.sh` of the installed package, so every `.deb` upgrade from 0.5.2
+or an earlier version has the defect, including the upgrade to 0.5.3.
+The `.apk` is built from the same scripts but is not affected: an apk
+upgrade runs none of them, and on a host without `/run/systemd/system`
+they skip systemd. The Docker image and the Helm chart do not use them.
 
 ## Problem
 
@@ -112,10 +113,11 @@ and running after the upgrade, and after a reboot.
 * A first install is unchanged: the operator enables the service.
 * `apt remove` still stops and disables the service.
 * Every node upgraded with the `.deb` to 0.5.2 or an earlier version has
-  its service disabled, and the upgrade from 0.5.2 or earlier to 0.5.3
-  leaves it disabled too. Its operator must run
-  `systemctl enable --now skoed` once after that upgrade. The release
-  notes and the upgrade pages say so.
+  its service disabled. The upgrade from 0.5.2 or earlier to 0.5.3
+  stops and disables it on every `.deb` node, including one installed
+  fresh and never upgraded, so the node is down at once. Its operator
+  must run `systemctl enable --now skoed` right after that upgrade. The
+  release notes and the upgrade pages say so.
 * The outage lasted two days because nothing watched the DNS answers of
   the home cluster; monitoring is recorded in TODO.md.
 * The exception is for this fix only. It does not lift Rule 5 for any

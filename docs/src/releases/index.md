@@ -18,21 +18,22 @@ a Proxmox cluster validation run.
 
 - **Service disabled after a package upgrade, fixed**: upgrading the
   `.deb` (`dpkg -i` or `apt install`) disabled the `skoed` service and
-  did not start it again. The node kept running only if it was started
-  by hand; after the next reboot, skoed stayed stopped and the node
+  did not start it again. The node ran again only if it was started by
+  hand; after the next reboot, skoed stayed stopped and the node
   answered no DNS queries. The package now stops and disables the
-  service only when it is removed. An upgrade leaves the service
-  enabled, and restarts it on the new binary if it is enabled; a
-  disabled service stays stopped.
-- **Who is affected**: every node upgraded with the `.deb` to 0.5.2 or
-  an earlier version. A first install is unchanged: the service is
-  enabled by the operator (`systemctl enable --now skoed`).
-- **What to do**: upgrade to 0.5.3, then run
-  `sudo systemctl enable --now skoed` once on each node and check that
-  `systemctl is-enabled skoed` prints `enabled`. The upgrade from 0.5.2
-  or earlier still leaves the service disabled, because dpkg first runs
-  the old package's removal script, which disables it. Later upgrades
-  keep it enabled.
+  service only when it is removed. An upgrade keeps the service enabled
+  or disabled as it was, and restarts an enabled one on the new binary.
+- **Who is affected**: every node installed from the `.deb` on 0.5.2 or
+  an earlier version. Earlier upgrades left its service disabled, and
+  the upgrade to 0.5.3 stops and disables it too, because dpkg first
+  runs the old package's removal script. A first install is unchanged:
+  the service is enabled by the operator
+  (`systemctl enable --now skoed`).
+- **What to do**: upgrade to 0.5.3, then right away run
+  `sudo systemctl enable --now skoed` on each node and check that
+  `systemctl is-enabled skoed` prints `enabled`. In a cluster, do it on
+  each node right after its upgrade, before waiting for it to rejoin.
+  Later upgrades keep the service enabled.
 
 ## v0.5.2 — Hotfix: stats aggregator crash under DNS load
 
