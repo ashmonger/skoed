@@ -8,11 +8,13 @@ skoed supports upgrading a running node without losing configuration. The proced
 sudo apt install ./skoed_<new-version>_<arch>.deb
 ```
 
-The package manager stops the old service, replaces the binary, and starts the new version automatically via systemd. Your `/etc/skoed/config.yaml` is never touched by the package — it is preserved across upgrades.
+The package manager replaces the binary. From 0.5.3 on, a `.deb` upgrade restarts skoed on the new binary if the service is enabled; a disabled service stays stopped. Your `/etc/skoed/config.yaml` is never touched by the package — it is preserved across upgrades.
 
 Up to 0.5.2, the package disables the service on every upgrade, so it
-does not start again after a reboot. After an upgrade from 0.5.2 or an
-earlier version, run `sudo systemctl enable --now skoed` once.
+does not start again after a reboot. The upgrade from 0.5.2 or an
+earlier version still runs the old package's removal script, so after
+any upgrade up to and including the one from 0.5.2, run
+`sudo systemctl enable --now skoed` once.
 
 Verify the upgrade:
 

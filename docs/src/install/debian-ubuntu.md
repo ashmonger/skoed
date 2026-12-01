@@ -42,12 +42,18 @@ root. Other hardening: `NoNewPrivileges`, `ProtectSystem=strict`,
 
 ```sh
 sudo apt install -y ./skoed_<new-version>_${ARCH}.deb
-sudo systemctl restart skoed
 ```
+
+From 0.5.3 on, the upgrade restarts skoed on the new binary if the
+service is enabled; a disabled service stays stopped.
 
 Up to 0.5.2, the package disables the service on every upgrade, so it
 does not start again after a reboot. After an upgrade from 0.5.2 or an
-earlier version, run `sudo systemctl enable --now skoed` once.
+earlier version, including the upgrade to 0.5.3, run once:
+
+```sh
+sudo systemctl enable --now skoed
+```
 
 Conffiles (`/etc/skoed/config.yaml`) are preserved by default. dpkg
 will prompt only if YOU edited the file AND we shipped a new default

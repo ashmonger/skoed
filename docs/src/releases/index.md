@@ -20,17 +20,19 @@ a Proxmox cluster validation run.
   `.deb` (`dpkg -i` or `apt install`) disabled the `skoed` service and
   did not start it again. The node kept running only if it was started
   by hand; after the next reboot, skoed stayed stopped and the node
-  answered no DNS queries. The package now disables the service only
-  when it is removed, and an upgrade keeps it enabled and restarts it
-  if it was running.
+  answered no DNS queries. The package now stops and disables the
+  service only when it is removed. An upgrade leaves the service
+  enabled, and restarts it on the new binary if it is enabled; a
+  disabled service stays stopped.
 - **Who is affected**: every node upgraded with the `.deb` to 0.5.2 or
   an earlier version. A first install is unchanged: the service is
   enabled by the operator (`systemctl enable --now skoed`).
 - **What to do**: upgrade to 0.5.3, then run
   `sudo systemctl enable --now skoed` once on each node and check that
-  `systemctl is-enabled skoed` prints `enabled`, because the upgrade
-  from 0.5.2 or earlier first runs the old package's removal script,
-  which disables the service.
+  `systemctl is-enabled skoed` prints `enabled`. The upgrade from 0.5.2
+  or earlier still leaves the service disabled, because dpkg first runs
+  the old package's removal script, which disables it. Later upgrades
+  keep it enabled.
 
 ## v0.5.2 — Hotfix: stats aggregator crash under DNS load
 
