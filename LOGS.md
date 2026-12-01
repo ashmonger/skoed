@@ -2,6 +2,7 @@
 
 ## Decisions log
 
+- **2026-12-01** — The home cluster (skoed1 in CT 666 on pve0, skoed2 in CT 667 on pve1) answered no DNS queries from 2026-11-29 around 09:03 UTC to 2026-12-01 17:10 UTC: both Proxmox hosts rebooted for a kernel update, and skoed stayed stopped because the `dpkg -i` upgrade to 0.5.0 on 2026-11-25 had disabled it. `packaging/scripts/prerm.sh` runs `systemctl disable skoed` on every call, including an upgrade, and `postinst.sh` never enables the service. Present since v0.1.0. The UoR approved a direct fix without a functional specification (disable only on removal, keep the enabled and running state across an upgrade) and a hotfix release v0.5.3; see `decisions/20261201-DirectFixPackageUpgradeDisablesService.md`.
 - **2026-11-27** — Under 400–3,000 qps in the DNS overload acceptance tests (branch `work/2/overload-tests`), node-2 exited with `fatal error: concurrent map iteration and map write` in the stats aggregator (`apps/skoed/internal/log/aggregates.go`, `tryFlush` → `buildAggregate` → `topN`): the flush iterates the hour bucket's maps without the lock while every query's `Observe` writes them. Present since v0.1.0. The UoR approved a direct fix without a functional specification (detach the bucket under the lock, merge it back on commit failure) and a hotfix release v0.5.2; see `decisions/20261127-DirectFixAggregatorMapRace.md`.
 - **2026-11-27** — skoed exited on `bind: cannot assign requested address` after a reboot of a Proxmox LXC container, started by systemd before the container's IP was set: once in the 5-node performance run (`demos/perf-5node-lxc/REPORT.md` T8, `tls listen 10.10.10.14:7000`) and twice in the journal of CT 221 during the AdGuard Home comparison runs (`start raft: raft transport: listen tcp 10.10.10.21:7000`; results on the perf host in `/root/perf/results/adguard-compare/`). The UoR approved a direct fix, with an acceptance test in place of a functional specification: skoed waits up to 60 s for a listen address that is not assigned yet; see `decisions/20261127-WaitForUnassignedListenAddress.md`.
 - **2026-11-26** — The UoR removed three planned milestones from the roadmap: M40 Companion / Remote-Admin App, M48 Skoed4Phone (DNS over VPN) and M49 Browser Extension Distribution. None had specs, tests or code; their sections are gone from `ROADMAP.md` and their rows from the `TODO.md` milestone index.
@@ -48,6 +49,12 @@
 - Canonical decisions and exceptions are recorded in `decisions/YYYYMMDD-<CamelCaseName>.md`.
 
 ## Exception pointers (optional)
+
+- **2026-12-01 — Direct fix for a package upgrade that disables the service** (Rule 5)
+  - Scope: `packaging/scripts/prerm.sh`, `preinst.sh` and `postinst.sh`; see `decisions/20261201-DirectFixPackageUpgradeDisablesService.md`.
+  - Rationale: a packaging defect with a known cause that left the UoR's DNS down for over two days after a reboot; the expected behavior (an upgrade keeps an enabled service enabled and running) was stated by the UoR.
+  - Mitigation: a retroactive functional scenario with an `@fsid` is owed (TODO.md); the release notes and the upgrade pages tell operators of 0.5.2 or earlier to run `systemctl enable --now skoed` once.
+  - UoR approval: inline (UoR approved the fix directly on 2026-12-01 and asked for a hotfix release v0.5.3).
 
 - **2026-11-27 — Direct fix for the stats aggregator map race** (Rule 5)
   - Scope: `tryFlush` and the merge on commit failure in `apps/skoed/internal/log/aggregates.go`; see `decisions/20261127-DirectFixAggregatorMapRace.md`.
