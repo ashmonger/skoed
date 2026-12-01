@@ -658,12 +658,13 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
   wait (branch fix/boot-bind-retry) — tagged 2026-11-27 (c948813)
 - [x] Release v0.5.2 — hotfix: stats aggregator crash (branch
   fix/aggregator-race) — tagged 2026-11-30 (331cbb2)
-- [ ] Packaging — a .deb upgrade leaves skoed disabled (`prerm.sh` runs
+- [x] Packaging — a .deb upgrade leaves skoed disabled (`prerm.sh` runs
   `systemctl disable skoed` on upgrade too, `postinst.sh` never enables
   it), so the node stays stopped after the next reboot; present since
   v0.1.0, took the home cluster's DNS down from 2026-11-29 to 2026-12-01
-  — fix in progress on fix/package-enable under
+  — fixed under
   `decisions/20261201-DirectFixPackageUpgradeDisablesService.md`
+  — 2026-12-01
 - [ ] Packaging — retroactive functional scenario with an `@fsid` owed by
   that exception: a node whose service is enabled and running before a
   .deb upgrade has it enabled and running after the upgrade and after a
