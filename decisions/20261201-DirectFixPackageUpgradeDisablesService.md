@@ -93,7 +93,7 @@ an upgrade with the unit enabled and with it disabled, the upgrade from
 
 The upgrade from 0.5.2 or earlier leaving the unit disabled is a known
 limitation, and `packaging/test-deb-upgrade.sh` asserts it: the operator
-runs `systemctl enable --now skoed` once after that upgrade.
+runs `systemctl enable --now skoed` right after that upgrade.
 
 A retroactive functional scenario is owed, recorded in TODO.md. Unlike
 `decisions/20261127-DirectFixAggregatorMapRace.md`, where
@@ -108,8 +108,11 @@ and running after the upgrade, and after a reboot.
 ## Consequences
 
 * An upgrade from 0.5.3 to a later version keeps the service enabled
-  and restarts it on the new binary. A disabled service stays disabled
-  and stopped.
+  and restarts it on the new binary. It neither starts nor restarts a
+  disabled service: a stopped one stays stopped, and one started by hand
+  without `enable`, as on the home cluster from 2026-11-25, keeps
+  running the old binary until it is restarted
+  (`systemctl enable --now skoed` or `systemctl restart skoed`).
 * A first install is unchanged: the operator enables the service.
 * `apt remove` still stops and disables the service.
 * Every node upgraded with the `.deb` to 0.5.2 or an earlier version has

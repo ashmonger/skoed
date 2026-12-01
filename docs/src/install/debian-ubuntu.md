@@ -45,7 +45,11 @@ sudo apt install -y ./skoed_<new-version>_${ARCH}.deb
 ```
 
 From 0.5.3 on, the upgrade restarts skoed on the new binary if the
-service is enabled; a disabled service stays stopped.
+service is enabled. It neither starts nor restarts a disabled service: a
+stopped one stays stopped, and one started by hand without `enable`
+keeps running the old binary until it is restarted. Run
+`sudo systemctl enable --now skoed` or `sudo systemctl restart skoed` to
+run the new binary.
 
 Up to 0.5.2, the package stops and disables the service on every
 upgrade: the node is down at once, and the service does not start again

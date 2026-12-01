@@ -8,9 +8,9 @@ skoed supports upgrading a running node without losing configuration. The proced
 sudo apt install ./skoed_<new-version>_<arch>.deb
 ```
 
-The package manager replaces the binary. From 0.5.3 on, a `.deb` upgrade restarts skoed on the new binary if the service is enabled; a disabled service stays stopped. Your `/etc/skoed/config.yaml` is never touched by the package — it is preserved across upgrades.
+The package manager replaces the binary. From 0.5.3 on, a `.deb` upgrade restarts skoed on the new binary if the service is enabled. It neither starts nor restarts a disabled service: a stopped one stays stopped, and one started by hand without `enable` keeps running the old binary until it is restarted; run `sudo systemctl enable --now skoed` or `sudo systemctl restart skoed` to run the new binary. Your `/etc/skoed/config.yaml` is never touched by the package — it is preserved across upgrades.
 
-Up to 0.5.2, the package stops and disables the service on every upgrade: the node is down at once, and the service does not start again after a reboot. The upgrade from 0.5.2 or an earlier version, including the upgrade to 0.5.3, still runs the old package's removal script, so run `sudo systemctl enable --now skoed` right after an upgrade from 0.5.2 or an earlier version.
+Up to 0.5.2, the package stops and disables the service on every upgrade: the node is down at once, and the service does not start again after a reboot. The upgrade from 0.5.2 or an earlier version, including the upgrade to 0.5.3, still runs the old package's removal script, so run `sudo systemctl enable --now skoed` right after it.
 
 Verify the upgrade:
 
@@ -82,7 +82,7 @@ Upgrade one node at a time to keep the cluster serving DNS throughout. Always up
 
 3. Upgrade the leader node last, the same way. Before the leader binary restarts, it transfers leadership to a healthy follower. The transfer takes less than one second. DNS queries are handled by the new leader immediately.
 
-**Expected downtime per node:** less than 1 second during leader transfer. Followers experience zero downtime.
+**Expected downtime per node:** less than 1 second during leader transfer. Followers experience zero downtime, except a `.deb` follower upgraded from 0.5.2 or an earlier version: it is down until `systemctl enable --now skoed`, while the cluster keeps serving DNS through the other nodes.
 
 ## Downgrade
 

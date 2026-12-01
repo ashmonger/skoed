@@ -116,7 +116,7 @@ Open `http://localhost:8080` to complete first-run setup.
 | **Helm (Kubernetes)** | Kubernetes 1.24+ | `helm install skoed oci://ghcr.io/ashmonger/charts/skoed` |
 | **Proxmox LXC** | Proxmox VE | `./scripts/proxmox-create.sh --id 200 --hostname skoed-1 --deb skoed_0.5.3_amd64.deb` |
 
-The `.deb` package does not enable or start skoed on a first install. Edit `/etc/skoed/config.yaml`, then run `sudo systemctl enable --now skoed`, and complete first-run setup at `http://<host>:8080`. From 0.5.3 on, an upgrade restarts skoed if the service is enabled; after an upgrade from 0.5.2 or earlier, run `sudo systemctl enable --now skoed` once.
+The `.deb` package does not enable or start skoed on a first install. Edit `/etc/skoed/config.yaml`, then run `sudo systemctl enable --now skoed`, and complete first-run setup at `http://<host>:8080`. From 0.5.3 on, an upgrade restarts skoed if the service is enabled; after an upgrade from 0.5.2 or earlier, run `sudo systemctl enable --now skoed` right after it: that upgrade stops the service.
 
 ---
 
