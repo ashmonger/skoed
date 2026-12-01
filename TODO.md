@@ -650,8 +650,8 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
   `systemctl start skoed`, wait until it has rejoined, delete
   `raft/raft-log.bolt.pre-compact`. Then lower the CTs back from 2 GB
 - [x] Scripts — `scripts/proxmox-create.sh`, `proxmox-create-alpine.sh` and
-  `proxmox-cluster.sh` default `SKOED_VERSION` to 0.5.2 (0.4.4 → 0.5.1
-  → 0.5.2) — 2026-11-27
+  `proxmox-cluster.sh` default `SKOED_VERSION` to 0.5.3 (0.4.4 → 0.5.1
+  → 0.5.2 → 0.5.3) — 2026-12-01
 - [ ] Releases — an empty `v0.5.0` draft may be left over from the failed
   release run 40; delete it on GitHub if present
 - [x] Release v0.5.1 — mTLS across hosts, DNS hot path, startup address
@@ -669,6 +669,8 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
   .deb upgrade has it enabled and running after the upgrade and after a
   reboot (`specs/functional/native-packaging.feature`)
 - [ ] Packaging — demo note and UoR validation of the package upgrade fix
+- [ ] Release v0.5.3 — hotfix: package upgrade disables the service
+  (branch fix/package-enable)
 - [ ] Ops — the live DNS outage of 2026-11-29 → 2026-12-01 went unnoticed
   for 2 days: add monitoring/alerting (e.g. the beszel instance on pve0)
   for DNS answers on 192.168.1.6/.7

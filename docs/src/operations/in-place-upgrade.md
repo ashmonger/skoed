@@ -10,6 +10,10 @@ sudo apt install ./skoed_<new-version>_<arch>.deb
 
 The package manager stops the old service, replaces the binary, and starts the new version automatically via systemd. Your `/etc/skoed/config.yaml` is never touched by the package — it is preserved across upgrades.
 
+Up to 0.5.2, the package disables the service on every upgrade, so it
+does not start again after a reboot. After an upgrade from 0.5.2 or an
+earlier version, run `sudo systemctl enable --now skoed` once.
+
 Verify the upgrade:
 
 ```bash

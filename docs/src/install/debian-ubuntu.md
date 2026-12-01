@@ -8,7 +8,7 @@ Tested on Debian 12 (bookworm), Debian 13 (trixie), Ubuntu 24.04 LTS.
 ```sh
 # Grab the latest .deb from the GitHub releases page.
 ARCH=$(dpkg --print-architecture)          # amd64 or arm64
-VERSION=0.5.2
+VERSION=0.5.3
 curl -fsSLO "https://github.com/skoed/skoed/releases/download/v${VERSION}/skoed_${VERSION}_${ARCH}.deb"
 
 # Install (apt auto-resolves the adduser dependency).
@@ -44,6 +44,10 @@ root. Other hardening: `NoNewPrivileges`, `ProtectSystem=strict`,
 sudo apt install -y ./skoed_<new-version>_${ARCH}.deb
 sudo systemctl restart skoed
 ```
+
+Up to 0.5.2, the package disables the service on every upgrade, so it
+does not start again after a reboot. After an upgrade from 0.5.2 or an
+earlier version, run `sudo systemctl enable --now skoed` once.
 
 Conffiles (`/etc/skoed/config.yaml`) are preserved by default. dpkg
 will prompt only if YOU edited the file AND we shipped a new default
