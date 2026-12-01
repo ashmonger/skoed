@@ -8,10 +8,28 @@
 # upgrade. <new.deb> and <newer.deb> carry the scripts under test, with
 # two increasing versions so the second one upgrades the first.
 #
+# Get <old.deb> from the v0.5.2 release:
+#
+#   curl -fLO https://github.com/ashmonger/skoed/releases/download/v0.5.2/skoed_0.5.2_amd64.deb
+#
+# Build <new.deb> and <newer.deb> from this tree with nfpm, after
+# `make build` (or with any skoed binary copied to apps/skoed/skoed):
+#
+#   for v in 0.5.3~rc1 0.5.3~rc2; do
+#       SKOED_VERSION=$v nfpm pkg --packager deb \
+#           --config packaging/nfpm.yaml --target dist/
+#   done
+#
+# which gives dist/skoed_0.5.3~rc1-1_amd64.deb and
+# dist/skoed_0.5.3~rc2-1_amd64.deb.
+#
 # It needs root and a booted systemd (PID 1), so it does not run in the
 # plain docker container used by test-deb.sh. Run it in a throwaway
 # container or VM: it installs, upgrades, removes and purges skoed, and
 # writes /etc/skoed/config.yaml with a test config on non-standard ports.
+# On exit, it purges skoed and removes /etc/skoed, /var/lib/skoed,
+# /var/log/skoed and its LXC drop-in. So it refuses to run where a skoed
+# package is already installed, unless SKOED_TEST_PURGE_OK=1 is set.
 
 set -euo pipefail
 
@@ -24,15 +42,34 @@ if [ "$(id -u)" -ne 0 ] || [ ! -d /run/systemd/system ]; then
     exit 2
 fi
 
+status="$(dpkg-query -W -f '${db:Status-Status}' skoed 2>/dev/null || true)"
+if [ -n "$status" ] && [ "$status" != not-installed ] \
+        && [ "${SKOED_TEST_PURGE_OK:-}" != 1 ]; then
+    echo "skoed is $status here and this test purges it;" \
+        "set SKOED_TEST_PURGE_OK=1 to run anyway" >&2
+    exit 2
+fi
+
 FAILED=0
 fail() { echo "FAIL: $*"; FAILED=1; }
 ok() { echo "ok:   $*"; }
 
+DROPIN=/etc/systemd/system/skoed.service.d/lxc.conf
+
 purge() {
     dpkg --purge skoed >/dev/null 2>&1 || true
-    rm -rf /etc/systemd/system/skoed.service.d
+    if [ -e "$DROPIN" ]; then
+        rm -f "$DROPIN"
+        rmdir --ignore-fail-on-non-empty "$(dirname "$DROPIN")"
+    fi
     systemctl daemon-reload
 }
+
+cleanup() {
+    purge
+    rm -rf /etc/skoed /var/lib/skoed /var/log/skoed
+}
+trap cleanup EXIT
 
 install_deb() {
     DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold "$1" >/dev/null
@@ -55,9 +92,9 @@ EOF
     # Unprivileged LXC refuses these sandboxing options, same drop-in as
     # scripts/proxmox-create.sh.
     if [ "$(systemd-detect-virt -c 2>/dev/null || true)" = lxc ]; then
-        mkdir -p /etc/systemd/system/skoed.service.d
+        mkdir -p "$(dirname "$DROPIN")"
         printf '[Service]\nProtectKernelTunables=no\nProtectKernelModules=no\nProtectControlGroups=no\n' \
-            >/etc/systemd/system/skoed.service.d/lxc.conf
+            >"$DROPIN"
         systemctl daemon-reload
     fi
 }

@@ -25,18 +25,20 @@ chown -R skoed:skoed /var/lib/skoed /var/log/skoed 2>/dev/null || true
 # The prerm of 0.5.2 and older disables the unit in step 1, before any
 # script of the new package runs, and nothing records that the unit was
 # enabled. So the upgrade from 0.5.2 or older leaves the unit disabled
-# and stopped: the operator runs `systemctl enable --now skoed` once
+# and stopped: the operator runs `systemctl enable --now skoed` right
 # after it. We don't enable the unit here because that would also start
 # skoed where the operator installed it but never enabled it.
-if [ "${1:-}" = configure ] && [ -n "${2:-}" ]; then
-    if [ -d /run/systemd/system ] \
-            && systemctl is-enabled --quiet skoed 2>/dev/null; then
+upgrade() {
+    [ -d /run/systemd/system ] || return 0
+    if systemctl is-enabled --quiet skoed 2>/dev/null; then
         systemctl restart skoed || true
+    else
+        echo 'skoed upgraded; the service is not enabled: run "sudo systemctl enable --now skoed" to start it'
     fi
-    exit 0
-fi
+}
 
-cat <<'NEXT'
+next_steps() {
+    cat <<'NEXT'
 skoed installed.
 
 Next steps:
@@ -47,3 +49,20 @@ Next steps:
 
 Docs:  https://github.com/skoed/skoed
 NEXT
+}
+
+case "${1:-}" in
+    configure)
+        if [ -n "${2:-}" ]; then
+            upgrade
+        else
+            next_steps
+        fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        # apk's post-install, which gets the new version.
+        next_steps
+        ;;
+esac
