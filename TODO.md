@@ -674,10 +674,14 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
 - [ ] Docs — the install pages use github.com/skoed/skoed while the scripts
   and README use ashmonger/skoed
 - [x] M50 — demo note and UoR validation — 2026-11-25
-- [ ] DNS — `config.example.yaml` enables both `ipv4` and `ipv6`, and the
+- [x] DNS — `config.example.yaml` enables both `ipv4` and `ipv6`, and the
   daemon then fails with `listen tcp 0.0.0.0:53: bind: address already in
-  use` on a host with `net.ipv6.bindv6only = 0` (seen on Debian 13, also on
-  master); needs its own spec
+  use` (seen on Debian 13, also on master) — 2026-12-02, direct fix on
+  `fix/default-config`
+  (`decisions/20261202-DirectFixDualStackDnsBind.md`)
+- [ ] Spec — retroactive scenario for the IPv4-only fallback when IPv6 is
+  unavailable (`FS-DualStackDnsIPv4OnlyWhenIPv6Unavailable`), owed by
+  `decisions/20261202-DirectFixDualStackDnsBind.md`
 
 ## Backlog
 
