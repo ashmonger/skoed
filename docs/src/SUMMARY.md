@@ -24,7 +24,7 @@
 
 # Configuration
 
-- [DNS — listen, upstreams, cache](configuration/dns.md)
+- [DNS — listen, upstreams, cache, capacity](configuration/dns.md)
 - [Blocklists & allowlists](configuration/blocklists.md)
 - [Profiles & schedules](configuration/profiles.md)
 - [Categories](configuration/categories.md)

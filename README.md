@@ -106,15 +106,15 @@ Open `http://localhost:8080` to complete first-run setup.
 
 ## Installation
 
-> **Note:** Commands below use version `0.5.3` as an example. Check the [releases page](https://github.com/ashmonger/skoed/releases) for the latest version.
+> **Note:** Commands below use version `0.6.0` as an example. Check the [releases page](https://github.com/ashmonger/skoed/releases) for the latest version.
 
 | Method | Platform | Command |
 |--------|----------|---------|
 | **Docker** | Any | `docker run -d -p 53:53/udp -p 53:53/tcp -p 8080:8080 ghcr.io/ashmonger/skoed:latest` |
-| **Debian / Ubuntu** | x86-64, arm64 | `wget https://github.com/ashmonger/skoed/releases/download/v0.5.3/skoed_0.5.3_amd64.deb && sudo dpkg -i skoed_0.5.3_amd64.deb` |
-| **Alpine Linux** | x86-64, arm64 | `wget https://github.com/ashmonger/skoed/releases/download/v0.5.3/skoed_0.5.3_amd64.apk && apk add --allow-untrusted skoed_0.5.3_amd64.apk` |
+| **Debian / Ubuntu** | x86-64, arm64 | `wget https://github.com/ashmonger/skoed/releases/download/v0.6.0/skoed_0.6.0_amd64.deb && sudo dpkg -i skoed_0.6.0_amd64.deb` |
+| **Alpine Linux** | x86-64, arm64 | `wget https://github.com/ashmonger/skoed/releases/download/v0.6.0/skoed_0.6.0_amd64.apk && apk add --allow-untrusted skoed_0.6.0_amd64.apk` |
 | **Helm (Kubernetes)** | Kubernetes 1.24+ | `helm install skoed oci://ghcr.io/ashmonger/charts/skoed` |
-| **Proxmox LXC** | Proxmox VE | `./scripts/proxmox-create.sh --id 200 --hostname skoed-1 --deb skoed_0.5.3_amd64.deb` |
+| **Proxmox LXC** | Proxmox VE | `./scripts/proxmox-create.sh --id 200 --hostname skoed-1 --deb skoed_0.6.0_amd64.deb` |
 
 The `.deb` package does not enable or start skoed on a first install. Edit `/etc/skoed/config.yaml`, then run `sudo systemctl enable --now skoed`, and complete first-run setup at `http://<host>:8080`. From 0.5.3 on, an upgrade restarts skoed if the service is enabled; after an upgrade from 0.5.2 or earlier, run `sudo systemctl enable --now skoed` right after it: that upgrade stops the service.
 

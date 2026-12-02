@@ -5,6 +5,7 @@ a Proxmox cluster validation run.
 
 | Release | Feature | Test report |
 |---------|---------|-------------|
+| v0.6.0 | DNS overload protection, default config starts | [Demo note](https://github.com/ashmonger/skoed/blob/master/demos/dns-overload-protection/DEMO_NOTE.md) |
 | v0.5.3 | Hotfix: a package upgrade disables the service | — |
 | v0.5.2 | Hotfix: stats aggregator crash under DNS load | — |
 | v0.5.1 | DNS hot path, mTLS across hosts, startup address wait | [Performance report](https://github.com/ashmonger/skoed/blob/master/demos/perf-5node-lxc/REPORT.md) |
@@ -13,6 +14,54 @@ a Proxmox cluster validation run.
 | [v0.1.2](https://github.com/ashmonger/skoed/releases/tag/v0.1.2) | M14 — Block dynamic-lease clients | [Test report](m14-test-report.html) |
 | [v0.1.1](https://github.com/ashmonger/skoed/releases/tag/v0.1.1) | M13 — Filtering pause | — |
 | [v0.1.0](https://github.com/ashmonger/skoed/releases/tag/v0.1.0) | M11 — Distribution & packaging | — |
+
+## v0.6.0 — DNS overload protection
+
+- **DNS overload protection**: each node answers at most
+  `dns.capacity_qps` queries per second on its plain UDP listeners and
+  sends an immediate REFUSED response to the queries above it, instead
+  of letting them wait for CPU and memory. Clients get an answer or a
+  fast refusal and can retry on another server, and the node keeps
+  answering at its capacity. The setting is cluster-wide and applies to
+  each node; set it on the DNS settings page of the web UI ("DNS
+  capacity (queries per second)") or with `PATCH /api/v1/settings`. See
+  [DNS capacity](../configuration/dns.md#dns-capacity).
+- **Default capacity, 37,000 qps**: measured on a node with 2 CPU cores
+  and 2 GB of memory, leader included, at twice that rate for 15
+  minutes: 37,005 answers per second, 98.1–98.2 % of the queries
+  answered or refused, p99 of the answers 12.5–12.8 ms, no restart and
+  no leader election. While `dns.capacity_qps` is 0 the cluster follows
+  the shipped default. Set a lower value on smaller nodes.
+- **In-flight cap**: a node also refuses a query when 4,096 admitted
+  queries are already in flight, e.g. while the upstream resolvers time
+  out, which bounds the memory those queries hold.
+- **Visibility**: the `skoed_dns_overload_refused_total` counter counts
+  the queries refused for overload, and the node logs at most one line
+  per minute while it refuses queries:
+  `dns: overloaded: refused N queries in the last 60 s (DNS capacity C
+  queries per second)`.
+- **Memory limit**: when `GOMEMLIMIT` is not set, skoed sets the Go
+  memory limit at start to 80 % of the memory available to it (the
+  cgroup limit or `MemTotal`, whichever is lower) and logs it with
+  GOMAXPROCS.
+- **The packaged default config starts**: with `ipv4: true` and
+  `ipv6: true`, as in the `/etc/skoed/config.yaml` the package
+  installs, the daemon exited at start with `listen tcp 0.0.0.0:53:
+  bind: address already in use`. Each address family now has its own
+  sockets. On a host booted with `ipv6.disable=1`, a node with both
+  families enabled logs one line and listens on IPv4 only.
+- **Behavior change**: a node with `ipv4: true, ipv6: false` no longer
+  answers on IPv6. Its IPv4 listener was a dual-stack socket on `[::]`,
+  so it also answered IPv6 clients.
+- **Includes v0.5.3**: a package upgrade keeps the service enabled. The
+  upgrade from 0.5.2 or earlier still disables it; run
+  `sudo systemctl enable --now skoed` right after it (see v0.5.3 below).
+- **What to do**: TCP, DoH, DoT and DNSCrypt are not limited. A client
+  with a single DNS server sees a REFUSED response as a failure: give
+  each client at least two nodes. In a cluster with a capacity set,
+  set it again once every node runs v0.6.0: a write committed by a node
+  on 0.5.3 or earlier drops the setting, and the cluster goes back to
+  the shipped default.
 
 ## v0.5.3 — Hotfix: a package upgrade disables the service
 

@@ -1,4 +1,4 @@
-# DNS — listener, upstreams, cache
+# DNS — listener, upstreams, cache, capacity
 
 skoed acts as a full DNS resolver for your network. This page covers the
 plain DNS listener (UDP + TCP port 53), upstream resolver selection, and
@@ -137,6 +137,66 @@ dns:
 
 ---
 
+## DNS capacity
+
+Each node answers at most `dns.capacity_qps` DNS queries per second on
+its plain UDP listeners, with a burst allowance of one second's worth of
+queries. Queries above it receive an immediate REFUSED response instead
+of waiting for CPU, so the node keeps answering at its capacity, its
+memory stays bounded, and clients can retry on another server. The
+setting is cluster-wide and applies to each node separately.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `dns.capacity_qps` | `0` | Queries per second each node answers at most. `0` follows the default skoed ships, 37,000 qps; otherwise between `100` and `1000000` |
+
+The shipped default is the capacity measured on a node with 2 CPU cores
+and 2 GB of memory, the leader included. On a smaller node, set a lower
+value; on a larger one, a higher value lets the node answer more, but a
+value above what the node can answer leaves less CPU for Raft, and a
+leader can lose its leadership under load. While the setting is `0`,
+the cluster follows the shipped default, including when a later release
+changes it.
+
+Change it on the **DNS** settings page of the web UI ("DNS capacity
+(queries per second)"; leave the field empty to follow the default) or
+through the API:
+
+```sh
+curl -s -u admin:password -X PATCH http://skoed:8080/api/v1/settings \
+  -H 'Content-Type: application/json' \
+  -d '{"dns":{"capacity_qps":20000}}'
+```
+
+`GET /api/v1/settings` shows the stored value (`capacity_qps`), the
+value the nodes apply (`capacity_qps_effective`) and the shipped default
+(`capacity_qps_default`).
+
+Besides the rate, a node refuses a query when 4,096 admitted queries
+are already in flight, e.g. while the upstream resolvers time out.
+TCP, DoH, DoT and DNSCrypt queries are not limited and not counted.
+
+A node that refuses queries for overload:
+
+* increases the `skoed_dns_overload_refused_total` counter (see
+  [Prometheus metrics](metrics.md));
+* logs at most one line per minute while it refuses queries:
+
+  ```
+  dns: overloaded: refused 61234 queries in the last 60 s (DNS capacity 37000 queries per second)
+  ```
+
+A client with a single DNS server sees a REFUSED response as a failure.
+Give each client at least two skoed nodes (e.g. through DHCP).
+
+> **Memory limit:** when the `GOMEMLIMIT` environment variable is not
+> set, skoed sets the Go memory limit at start to 80 % of the memory
+> available to it (the cgroup limit or `MemTotal`, whichever is lower)
+> and logs the value. Set `GOMEMLIMIT` in the service environment to
+> use another value.
+
+---
+
 ## Trusted subnets
 
 By default skoed answers queries from any client address. To restrict
@@ -192,4 +252,5 @@ dns:
   cache:
     enabled: true
     max_entries: 10000
+  capacity_qps: 0          # 0 = the shipped default (37,000 qps per node)
 ```
