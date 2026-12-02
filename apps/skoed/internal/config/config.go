@@ -258,9 +258,9 @@ type DNSConfig struct {
 }
 
 // DefaultDNSCapacityQPS is the shipped DNS capacity, used while
-// dns.capacity_qps is 0. Provisional until measured on the bench of
-// TS-DnsOverloadProtection § 9.
-const DefaultDNSCapacityQPS = 10000
+// dns.capacity_qps is 0: the capacity measured on 2 cores on the bench
+// of TS-DnsOverloadProtection § 9.
+const DefaultDNSCapacityQPS = 37000
 
 // Bounds of a dns.capacity_qps set by the administrator.
 const (

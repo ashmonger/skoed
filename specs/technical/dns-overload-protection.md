@@ -61,7 +61,7 @@ goroutine is started for them.
 | Go field | `config.DNSConfig.CapacityQPS int` with tags `yaml:"capacity_qps,omitempty" json:"capacity_qps"` (no `omitempty` in JSON, so a stored 0 is returned as 0) |
 | Type | integer, queries per second |
 | Stored values | `0` (or absent): not set, the node follows the shipped default. `100`–`1000000`: set by the administrator, kept even when equal to the current default. |
-| Shipped default | `DefaultDNSCapacityQPS` in `internal/config`: measured, see § 9 Default capacity. Until measured: 10,000 (provisional). |
+| Shipped default | `DefaultDNSCapacityQPS` in `internal/config`: 37,000, measured, see § 9 Default capacity. |
 | Effective value | `CapacityQPS` when it is not 0, otherwise `DefaultDNSCapacityQPS` (`DNSConfig.EffectiveCapacityQPS()`); shown as `capacity_qps_effective` (§ 7). |
 
 `Config.Defaults()` does not fill the field: a cluster where the
@@ -296,7 +296,7 @@ lists loaded and no DNS load. The bound comes from four points:
    flight are about C × the mean handling time. With the Background (70 %
    cached, 10 % blocked, 20 % cache misses answered upstream within
    10 ms), the mean is about 0.2 × 11 ms + 0.8 × 0.05 ms ≈ 2.3 ms: about
-   25 goroutines in flight at C = 10,000, a few hundred with jitter,
+   85 goroutines in flight at C = 37,000, a few hundred with jitter,
    each with an 8–32 KB stack — under 10 MB.
 3. **The other per-query structures are bounded**: DNS cache and query
    log at 10,000 entries each (about 10 MB and 3 MB when full), the
@@ -304,8 +304,8 @@ lists loaded and no DNS load. The bound comes from four points:
 
 4. **At most 4,096 admitted queries are in flight** (decision D-1).
    Without it, point 2 depends on the upstream: with an upstream that
-   times out (3 s by default), C × 3 s goroutines wait, e.g. 30,000 at
-   C = 10,000, several hundred MB. With it, they hold at most
+   times out (3 s by default), C × 3 s goroutines wait, e.g. 111,000 at
+   C = 37,000, 1–3.5 GB. With it, they hold at most
    4,096 × 32 KB = 128 MB of stacks.
 
 The in-flight count is `Admission.inFlight`, an `atomic.Int64`. Today
@@ -513,17 +513,47 @@ second)", next to the other DNS settings:
 
 | Date | Commit | Bench | C (qps) | Scenarios |
 |---|---|---|---|---|
-| — | — | — | not measured yet | — |
+| 2026-12-02 | 9104427 (`skoed v0.5.2-34-g9104427`) | § 9.2 on ns3081405.ip-147-135-254.eu, with the deviation below | 37,000 | the three 2 × C scenarios pass for 15 minutes at 74,000 qps |
 
-Until it is measured, `DefaultDNSCapacityQPS` = **10,000 (provisional)**.
-Rationale: the capacity of the v0.5.1 hot-path build on the 70/20/10
-mix was 17,500–25,000 qps on 1 core (§ 1, capacity row; not the maximum
-throughput rows). 10,000 is about half of the lower figure, 17,500, on
-1 core, while the target node has 2 cores. The margin covers what that
-measurement did not include: at 2 × C the node also refuses C queries
-per second (two system calls each), the leader also runs Raft, and the
-bench host shares physical cores (§ 9.2). The release ships the
-measured value (IMPLEMENTATION_PLAN.md).
+`DefaultDNSCapacityQPS` = **37,000**: the C confirmed by the procedure
+of § 9.2. Raw results: `/root/perf/results/capacity-20261202/` on the
+perf host.
+
+Screening, 2 minutes at 2 × C:
+
+| C (qps) | Result | Answered or REFUSED |
+|---|---|---|
+| 28,000 | pass | — |
+| 39,000 | fail | 96.478 % |
+| 33,000 | pass | — |
+| 36,000 | pass | — |
+| 37,000 | pass | 98.262 % |
+| 38,000 | fail | 97.484 % |
+
+Confirmation at C = 37,000, 15 minutes at 74,000 qps:
+
+| | Follower run (FS-DnsOverloadAnswersUpToCapacity, FS-DnsOverloadRefusesExcess) | Leader run (FS-DnsOverloadMemoryBounded) |
+|---|---|---|
+| Answered, mean | 37,005/s (lowest minute 36,999.6/s) | 37,004/s |
+| Answered or REFUSED | 98.194 % | 98.085 % |
+| p99 of answers | 12.54 ms | 12.80 ms |
+| p99.9 of all responses | 19.45 ms | 19.97 ms |
+| Restart, election | none (term 19 → 19) | none (term 20 → 20) |
+| Memory | peak about +125 MB above the first idle level of the day (85 MB) | RSS 171.9 → 176.3 MB over the run, peak about +91 MB above 85 MB |
+| Refusals | `skoed_dns_overload_refused_total` increase = REFUSED received (32,060,738); 15 `dns: overloaded` log lines | — |
+
+Cache hit ratio: 77.7 % (at least 65 % required).
+
+The binding criterion is the 98 % bound on answered or REFUSED queries.
+The lost queries are dropped at the node's UDP receive buffer (the
+`RcvbufErrors` counter matches them), with the node at about 1.3 of its
+2 cores.
+
+Deviation (D-5): the load generator and Knot share physical cores 2–3
+with n1 and n3, including the leader in the follower runs; n1 and n3
+run with GOMAXPROCS 4 under a 2-CPU quota; host processes may run on
+CPUs 4–5; the "ads" list is synthetic (99,999 names plus
+`tracker.example.com`). Node under test: cpuset 0-1, GOMAXPROCS 2.
 
 ### 9.2 Procedure
 

@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/skoed/skoed/internal/config"
 )
 
 const second = int64(time.Second)
@@ -236,8 +238,8 @@ func TestServerHolderRebuildKeepsAdmission(t *testing.T) {
 	if h.adm.Load() != adm {
 		t.Fatal("rebuild replaced the Admission")
 	}
-	if adm.bucket.rate != 10000 {
-		t.Fatalf("rate after a rebuild with capacity 0 = %d; want the default 10000", adm.bucket.rate)
+	if adm.bucket.rate != config.DefaultDNSCapacityQPS {
+		t.Fatalf("rate after a rebuild with capacity 0 = %d; want the default %d", adm.bucket.rate, config.DefaultDNSCapacityQPS)
 	}
 	if lvl := adm.bucket.level / second; lvl > 100 {
 		t.Fatalf("level after rebuild = %d tokens; a rebuild must not refill the bucket", lvl)
