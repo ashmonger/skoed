@@ -2,6 +2,9 @@ package dns
 
 import (
 	"fmt"
+	"log"
+	"net"
+	"strings"
 	"sync"
 
 	"github.com/skoed/skoed/internal/config"
@@ -34,16 +37,30 @@ type Server struct {
 	wrapper *swappableHandler
 	adm     *Admission // nil: the UDP listeners admit every query
 	servers []*dns.Server
+	// probeIPv6 returns an error when no IPv6 socket can be created on
+	// the host.
+	probeIPv6 func() error
 }
 
 // New creates a Server but does not start any listeners. When adm is not
 // nil, the UDP listeners admit queries through it.
 func New(cfg config.DNSConfig, handler *Handler, adm *Admission) *Server {
 	return &Server{
-		cfg:     cfg,
-		wrapper: &swappableHandler{current: handler},
-		adm:     adm,
+		cfg:       cfg,
+		wrapper:   &swappableHandler{current: handler},
+		adm:       adm,
+		probeIPv6: probeIPv6Socket,
 	}
+}
+
+// probeIPv6Socket creates and closes an IPv6 UDP socket. It fails on a
+// host booted with ipv6.disable=1.
+func probeIPv6Socket() error {
+	c, err := net.ListenPacket("udp6", "[::]:0")
+	if err != nil {
+		return err
+	}
+	return c.Close()
 }
 
 // UpdateHandler replaces the DNS query handler without restarting listeners.
@@ -62,10 +79,26 @@ func (s *Server) ListenCfgChanged(newCfg config.DNSConfig) bool {
 
 // Start begins listening on all enabled address families and protocols.
 // It blocks until all listeners are ready, then returns. Call Shutdown to stop.
+//
+// Each family has its own sockets. On a wildcard IPv4 address, the "udp"
+// and "tcp" networks make Go open a dual-stack IPv6 socket on [::], which
+// collides with the IPv6 listener, so IPv4 uses "udp4" and "tcp4". Go
+// sets IPV6_V6ONLY on "udp6" and "tcp6" sockets, so the IPv6 listener
+// binds whatever the host's net.ipv6.bindv6only is.
+//
+// With both families enabled on a host where IPv6 is not available, the
+// server listens on IPv4 only and logs it once.
 func (s *Server) Start() error {
-	addr := fmt.Sprintf(":%d", s.cfg.Listen.Port)
-	v4addr := fmt.Sprintf("0.0.0.0:%d", s.cfg.Listen.Port)
-	v6addr := fmt.Sprintf("[::]:%d", s.cfg.Listen.Port)
+	ipv4, ipv6 := s.cfg.Listen.IPv4, s.cfg.Listen.IPv6
+	if !ipv4 && !ipv6 {
+		ipv4, ipv6 = true, true
+	}
+	if ipv4 && ipv6 {
+		if err := s.probeIPv6(); err != nil {
+			log.Printf("dns: IPv6 is not available on this host, listening on IPv4 only: %v", err)
+			ipv6 = false
+		}
+	}
 
 	type spec struct {
 		net  string
@@ -73,22 +106,18 @@ func (s *Server) Start() error {
 	}
 
 	var specs []spec
-	if s.cfg.Listen.IPv4 {
+	if ipv4 {
+		v4addr := fmt.Sprintf("0.0.0.0:%d", s.cfg.Listen.Port)
 		specs = append(specs,
-			spec{"udp", v4addr},
-			spec{"tcp", v4addr},
+			spec{"udp4", v4addr},
+			spec{"tcp4", v4addr},
 		)
 	}
-	if s.cfg.Listen.IPv6 {
+	if ipv6 {
+		v6addr := fmt.Sprintf("[::]:%d", s.cfg.Listen.Port)
 		specs = append(specs,
 			spec{"udp6", v6addr},
 			spec{"tcp6", v6addr},
-		)
-	}
-	if len(specs) == 0 {
-		specs = append(specs,
-			spec{"udp", addr},
-			spec{"tcp", addr},
 		)
 	}
 
@@ -107,7 +136,7 @@ func (s *Server) Start() error {
 				ready <- struct{}{}
 			},
 		}
-		if s.adm != nil && (sp.net == "udp" || sp.net == "udp6") {
+		if s.adm != nil && strings.HasPrefix(sp.net, "udp") {
 			srv.Handler = &udpHandler{next: s.wrapper, adm: s.adm}
 			srv.DecorateReader = s.adm.decorate
 		}
