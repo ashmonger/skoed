@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/skoed/skoed/internal/api/handlers"
@@ -44,7 +45,7 @@ type App struct {
 	dhcpMgr     *dhcp.Manager   // optional; nil when DHCP integration is disabled
 	dhcpServer  *dhcp.Server   // M23.5 built-in server; nil until wired
 	dhcpServer6 *dhcp.Server6  // M30 built-in DHCPv6 server; nil until wired
-	dnsCache  *dnsengine.Cache  // M4.7 — long-lived; survives Raft applies
+	dnsCache  atomic.Pointer[dnsengine.Cache] // M4.7 — long-lived; survives Raft applies
 	metrics   *metrics.Metrics  // M5.1 — Prometheus exporter; nil disables /metrics
 
 	upgradeChecker *upgrade.Checker // M5.6 — release-feed cache; nil disables /upgrade/*
@@ -402,11 +403,11 @@ func (a *App) RestartBlockPageServer() {
 // /api/v1/dns/cache/* handlers reach it via GetDNSCache(). main.go
 // constructs the cache once at boot and keeps the same pointer across
 // every Raft-driven handler rebuild.
-func (a *App) SetDNSCache(c *dnsengine.Cache) { a.dnsCache = c }
+func (a *App) SetDNSCache(c *dnsengine.Cache) { a.dnsCache.Store(c) }
 
 // GetDNSCache returns the live DNS cache, or nil when caching is
 // disabled in config.
-func (a *App) GetDNSCache() *dnsengine.Cache { return a.dnsCache }
+func (a *App) GetDNSCache() *dnsengine.Cache { return a.dnsCache.Load() }
 
 // SetMetrics wires the M5.1 Prometheus exporter. Pass nil to keep
 // /metrics disabled (mainly useful for unit tests).
