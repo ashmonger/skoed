@@ -8,13 +8,13 @@ Tested on Debian 12 (bookworm), Debian 13 (trixie), Ubuntu 24.04 LTS.
 ```sh
 # Grab the latest .deb from the GitHub releases page.
 ARCH=$(dpkg --print-architecture)          # amd64 or arm64
-VERSION=0.5.2
+VERSION=0.5.3
 curl -fsSLO "https://github.com/skoed/skoed/releases/download/v${VERSION}/skoed_${VERSION}_${ARCH}.deb"
 
 # Install (apt auto-resolves the adduser dependency).
 sudo apt install -y "./skoed_${VERSION}_${ARCH}.deb"
 
-# Enable + start.
+# Edit /etc/skoed/config.yaml first, then enable + start.
 sudo systemctl enable --now skoed
 sudo systemctl status skoed --no-pager
 ```
@@ -42,7 +42,23 @@ root. Other hardening: `NoNewPrivileges`, `ProtectSystem=strict`,
 
 ```sh
 sudo apt install -y ./skoed_<new-version>_${ARCH}.deb
-sudo systemctl restart skoed
+```
+
+From 0.5.3 on, the upgrade restarts skoed on the new binary if the
+service is enabled. It neither starts nor restarts a disabled service: a
+stopped one stays stopped, and one started by hand without `enable`
+keeps running the old binary until it is restarted. Run
+`sudo systemctl enable --now skoed` or `sudo systemctl restart skoed` to
+run the new binary.
+
+Up to 0.5.2, the package stops and disables the service on every
+upgrade: the node is down at once, and the service does not start again
+after a reboot. The upgrade from 0.5.2 or an earlier version, including
+the upgrade to 0.5.3, still runs the old package's removal script, so
+run this right after it:
+
+```sh
+sudo systemctl enable --now skoed
 ```
 
 Conffiles (`/etc/skoed/config.yaml`) are preserved by default. dpkg
