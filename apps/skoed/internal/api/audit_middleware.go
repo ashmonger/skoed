@@ -15,6 +15,12 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+// auditBodyCapture bounds the copy of a write body kept for the audit
+// record. It matches the JSON body limit of the handlers (`maxJSONBody`,
+// 4 MiB), so the target and the diff summary are read from the whole body
+// of any JSON request a handler accepts.
+const auditBodyCapture = 4 << 20
+
 // auditMiddleware wraps the authenticated mutating route group. For
 // every non-read request it captures method + path + body, lets the
 // inner handler run, then posts an audit.append Raft command summarising
@@ -31,12 +37,18 @@ func (a *App) auditMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Capture body up to 8 KB so we can write a diff summary.
+		// Keep a copy of the first `auditBodyCapture` bytes for the target
+		// and the diff summary. The handler reads that copy followed by the
+		// rest of the original body, so it gets the whole body whatever its
+		// size and applies its own size limit.
 		var bodyBytes []byte
 		if r.Body != nil && r.ContentLength != 0 {
-			body, _ := io.ReadAll(io.LimitReader(r.Body, 8*1024))
+			body, _ := io.ReadAll(io.LimitReader(r.Body, auditBodyCapture))
 			bodyBytes = body
-			r.Body = io.NopCloser(bytes.NewReader(body))
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
 		}
 
 		rw := &auditResponseWriter{ResponseWriter: w, status: http.StatusOK}
