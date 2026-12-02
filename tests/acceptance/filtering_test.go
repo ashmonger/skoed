@@ -242,6 +242,28 @@ func TestBlocklistAddManual(t *testing.T) {
 	assertRcode(t, r, dns.RcodeNameError)
 }
 
+// FS-BlocklistAddManual — with 1,000 domains the create body is ~30 KB.
+// The audit middleware used to pass on only the first 8 KB of a write body,
+// so this create failed with 400 "invalid JSON".
+func TestBlocklistAddManualLargeList(t *testing.T) {
+	t.Parallel()
+	upstream := startFakeUpstream(t, fakeUpstreamReturnsA("93.184.216.34"))
+	n := startNode(t, NodeConfig{
+		Mode:              "forwarding",
+		UpstreamResolvers: []string{upstream},
+		BlockPolicy:       "nxdomain",
+	})
+
+	domains := make([]string, 1000)
+	for i := range domains {
+		domains[i] = fmt.Sprintf("d%04d.blocked.example.com", i)
+	}
+	addInlineBlocklist(t, n, "large", domains, "")
+
+	r := dnsQuery(t, n.DNSAddr, "d0999.blocked.example.com", dns.TypeA)
+	assertRcode(t, r, dns.RcodeNameError)
+}
+
 // FS-BlocklistRemove
 func TestBlocklistRemove(t *testing.T) {
 	t.Parallel()
