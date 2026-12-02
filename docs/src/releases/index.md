@@ -5,6 +5,7 @@ a Proxmox cluster validation run.
 
 | Release | Feature | Test report |
 |---------|---------|-------------|
+| v0.5.3 | Hotfix: a package upgrade disables the service | — |
 | v0.5.2 | Hotfix: stats aggregator crash under DNS load | — |
 | v0.5.1 | DNS hot path, mTLS across hosts, startup address wait | [Performance report](https://github.com/ashmonger/skoed/blob/master/demos/perf-5node-lxc/REPORT.md) |
 | [v0.5.0](https://github.com/ashmonger/skoed/releases/tag/v0.5.0) | M50 — Blocklist content distributed by the leader, bounded Raft log, peer HTTP over mTLS | [Demo note](https://github.com/ashmonger/skoed/blob/master/demos/m50/DEMO_NOTE.md) |
@@ -12,6 +13,27 @@ a Proxmox cluster validation run.
 | [v0.1.2](https://github.com/ashmonger/skoed/releases/tag/v0.1.2) | M14 — Block dynamic-lease clients | [Test report](m14-test-report.html) |
 | [v0.1.1](https://github.com/ashmonger/skoed/releases/tag/v0.1.1) | M13 — Filtering pause | — |
 | [v0.1.0](https://github.com/ashmonger/skoed/releases/tag/v0.1.0) | M11 — Distribution & packaging | — |
+
+## v0.5.3 — Hotfix: a package upgrade disables the service
+
+- **Service disabled after a package upgrade, fixed**: upgrading the
+  `.deb` (`dpkg -i` or `apt install`) disabled the `skoed` service and
+  did not start it again. The node ran again only if it was started by
+  hand; after the next reboot, skoed stayed stopped and the node
+  answered no DNS queries. The package now stops and disables the
+  service only when it is removed. An upgrade keeps the service enabled
+  or disabled as it was, and restarts an enabled one on the new binary.
+- **Who is affected**: every node installed from the `.deb` on 0.5.2 or
+  an earlier version. Earlier upgrades left its service disabled, and
+  the upgrade to 0.5.3 stops and disables it too, because dpkg first
+  runs the old package's removal script. A first install is unchanged:
+  the service is enabled by the operator
+  (`systemctl enable --now skoed`).
+- **What to do**: upgrade to 0.5.3, then right away run
+  `sudo systemctl enable --now skoed` on each node and check that
+  `systemctl is-enabled skoed` prints `enabled`. In a cluster, do it on
+  each node right after its upgrade, before waiting for it to rejoin.
+  Later upgrades keep the service enabled.
 
 ## v0.5.2 — Hotfix: stats aggregator crash under DNS load
 
