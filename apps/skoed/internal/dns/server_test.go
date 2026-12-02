@@ -1,10 +1,13 @@
 package dns
 
 import (
+	"bytes"
+	"log"
 	"net"
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -212,5 +215,32 @@ func TestServerAdmissionSharedByBothFamilies(t *testing.T) {
 	}
 	if got := h.OverloadRefused(); got < uint64(refused4+refused6) {
 		t.Fatalf("OverloadRefused = %d; want at least the %d REFUSED received", got, refused4+refused6)
+	}
+}
+
+// On a host booted with ipv6.disable=1, no IPv6 socket can be created.
+// With both families enabled, the server then starts on IPv4 and logs
+// one line.
+func TestServerStartsOnIPv4WhenIPv6Unavailable(t *testing.T) {
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+
+	cfg := config.DNSConfig{Listen: config.ListenConfig{Port: freeDualStackPort(t), IPv4: true, IPv6: true}}
+	srv := New(cfg, nil, nil)
+	srv.wrapper.swap(answerAll)
+	srv.probeIPv6 = func() error {
+		return &net.OpError{Op: "listen", Net: "udp6", Err: os.NewSyscallError("socket", syscall.EAFNOSUPPORT)}
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer srv.Shutdown()
+
+	if _, err := exchange("udp", "127.0.0.1", cfg.Listen.Port); err != nil {
+		t.Fatalf("query to 127.0.0.1: %v", err)
+	}
+	if got := strings.Count(logs.String(), "\n"); got != 1 || !strings.Contains(logs.String(), "IPv6") {
+		t.Fatalf("log = %q; want one line about IPv6", logs.String())
 	}
 }
