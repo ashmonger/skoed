@@ -248,17 +248,10 @@ func runDaemon(cfgPath string) {
 	// rebuildDNS call before that (Raft replay on a joining node) is
 	// ignored: the start builds its handler from a fresh snapshot.
 	var dnsServer dnsengine.ServerHolder
-	var encryptedSrv *dnsengine.EncryptedServer  // populated below; closure captures by name
-	var dnscryptSrv  *dnsengine.DNSCryptServer  // M8: populated below if DNSCryptPort > 0
-	var dhcpMgr *dhcp.Manager                   // populated below; closure captures by name
-	// M4.7: long-lived DNS cache. Survives every Raft apply (config
-	// edits used to wipe the whole cache as a side effect of
-	// constructing a fresh handler-and-cache pair). Allocated once
-	// before rebuildDNS is called.
-	var dnsCache *dnsengine.Cache
-	if snap.DNS.Cache.Enabled {
-		dnsCache = dnsengine.NewCache(snap.DNS.Cache.MaxEntries)
-	}
+	var dhcpMgr *dhcp.Manager // populated below; closure captures by name
+	// dnsDeps holds the handler dependencies and the DoH/DoT and
+	// DNSCrypt servers; its fields are set below.
+	dnsDeps := &dnsWiring{}
 
 	// M5.4 — blocklist refresh scheduler. Started on every node; only the
 	// leader does work each tick. Declared up here so the metrics
@@ -283,6 +276,7 @@ func runDaemon(cfgPath string) {
 	prom := metrics.New(metrics.Options{
 		Build: metrics.BuildInfo{Version: version, Commit: commit},
 		CacheStats: func() metrics.CacheSnapshot {
+			dnsCache := dnsDeps.Cache()
 			if dnsCache == nil {
 				return metrics.CacheSnapshot{Enabled: false}
 			}
@@ -380,54 +374,32 @@ func runDaemon(cfgPath string) {
 		AuthOK:          func(r *http.Request) bool { return app != nil && app.CheckBasicAuth(r) },
 	})
 
-	rebuildDNS := func(newCfg *config.Config) error {
-		newCfg.Defaults()
-		mergeNodeLocal(newCfg, node)
-		// M4.7: rebuild the cache only when caching toggles on/off or
-		// max_entries changes. Otherwise reuse the existing pointer so
-		// hot entries survive config edits.
-		if newCfg.DNS.Cache.Enabled {
-			if dnsCache == nil || dnsCache.Snapshot().MaxEntries != newCfg.DNS.Cache.MaxEntries {
-				dnsCache = dnsengine.NewCache(newCfg.DNS.Cache.MaxEntries)
-			}
-		} else {
-			dnsCache = nil
-		}
-		if app != nil {
-			app.SetDNSCache(dnsCache)
-		}
-		newHandler := buildDNSHandler(newCfg, app.GetFilterEng, queryLog, dhcpMgr, dnsCache, prom, onDeviceNew, app.GetBlockPageIP, app.GetBlockPageV6)
-		// M4: DoH and DoT must see the same fresh handler the plain UDP/TCP
-		// server is about to get — otherwise local-DNS / blocklist / SafeSearch
-		// changes via the API only take effect on UDP, and DoH keeps serving
-		// the boot-time handler until the process restarts.
-		if encryptedSrv != nil {
-			encryptedSrv.UpdateHandler(newHandler)
-		}
-		if dnscryptSrv != nil {
-			dnscryptSrv.UpdateHandler(newHandler)
-		} else if node.Node.DNS.Listen.DNSCryptPort > 0 {
-			// Keys may have just landed via Raft — try to start the server now.
-			if keys, kerr := c.GetDNSCryptKeys(); kerr == nil && keys != nil {
-				srv, serr := dnsengine.NewDNSCryptServer(newHandler, node.Node.DNS.Listen.DNSCryptPort, keys.Config)
-				if serr == nil {
-					if serr = srv.Start(); serr == nil {
-						dnscryptSrv = srv
-						log.Printf("DNSCrypt server started on :%d (keys just replicated)", node.Node.DNS.Listen.DNSCryptPort)
-					}
-				}
-				if serr != nil {
-					log.Printf("DNSCrypt: deferred start failed: %v", serr)
-				}
-			}
-		}
-		return dnsServer.Rebuild(newCfg.DNS, newHandler)
+	dnsDeps.snapshot = c.Store().Snapshot
+	dnsDeps.prepare = func(cfg *config.Config) {
+		cfg.Defaults()
+		mergeNodeLocal(cfg, node)
 	}
+	dnsDeps.build = func(cfg *config.Config, cache *dnsengine.Cache) *dnsengine.Handler {
+		return buildDNSHandler(cfg, app.GetFilterEng, queryLog, dhcpMgr, cache, prom, onDeviceNew, app.GetBlockPageIP, app.GetBlockPageV6)
+	}
+	dnsDeps.setCache = func(cache *dnsengine.Cache) {
+		if app != nil {
+			app.SetDNSCache(cache)
+		}
+	}
+	dnsDeps.rebuildPlain = dnsServer.Rebuild
+	if port := node.Node.DNS.Listen.DNSCryptPort; port > 0 {
+		dnsDeps.startDNSCrypt = func(h *dnsengine.Handler) (dnsListener, error) {
+			return startDNSCrypt(c, h, port)
+		}
+	}
+	// M4.7: long-lived DNS cache, kept across Raft applies.
+	dnsDeps.initCache(snap)
 
-	app = api.NewApp(c, authStore, queryLog, rebuildDNS)
+	app = api.NewApp(c, authStore, queryLog, dnsDeps.Rebuild)
 	app.SetBlocklistContent(blCache) // M50: before DNS starts serving
 	app.SetBuildInfo(version, commit)
-	app.SetDNSCache(dnsCache)
+	app.SetDNSCache(dnsDeps.Cache())
 	app.SetMetrics(prom)
 	app.SetMetricsRequireAuth(node.Node.API.Metrics.RequireAuth)
 
@@ -760,22 +732,39 @@ func runDaemon(cfgPath string) {
 	// ── end M50 peer API listener ──
 
 	// The boot handler is built here, from a fresh snapshot, once app,
-	// dhcpMgr and webhookDisp are assigned. A handler built by an earlier
-	// rebuildDNS could hold a nil app or dhcpMgr.
-	dnsCfg, err := dnsServer.Start(func() (config.DNSConfig, *dnsengine.Handler, error) {
-		bootSnap, err := c.Store().Snapshot()
+	// dhcpMgr and webhookDisp are assigned, and every DNS server starts
+	// with it.
+	var acmeMgr *dnsengine.AcmeManager
+	err = dnsDeps.Boot(func(cfg *config.Config, handler *dnsengine.Handler) (dnsListener, error) {
+		dnsCfg, err := dnsServer.Start(func() (config.DNSConfig, *dnsengine.Handler, error) {
+			return cfg.DNS, handler, nil
+		})
 		if err != nil {
-			return config.DNSConfig{}, nil, err
+			return nil, fmt.Errorf("start dns server: %w", err)
 		}
-		bootSnap.Defaults()
-		mergeNodeLocal(bootSnap, node)
-		handler := buildDNSHandler(bootSnap, app.GetFilterEng, queryLog, dhcpMgr, dnsCache, prom, onDeviceNew, app.GetBlockPageIP, app.GetBlockPageV6)
-		return bootSnap.DNS, handler, nil
+		log.Printf("DNS server listening on :%d (mode=%s)", dnsCfg.Listen.Port, dnsCfg.Mode)
+		enc, mgr, err := startEncryptedDNS(cfg, node, handler)
+		acmeMgr = mgr
+		if err != nil {
+			return nil, err
+		}
+		if enc == nil {
+			return nil, nil
+		}
+		return enc, nil
 	})
 	if err != nil {
-		log.Fatalf("start dns server: %v", err)
+		log.Fatalf("%v", err)
 	}
-	log.Printf("DNS server listening on :%d (mode=%s)", dnsCfg.Listen.Port, dnsCfg.Mode)
+	if node.Node.DNS.Listen.DNSCryptPort > 0 {
+		// M8: Leader-only key rotation ticker. Generates the initial keypair
+		// (first boot) and rotates it when it approaches expiry.
+		certTTL := time.Duration(node.Node.DNS.DNSCrypt.CertTTLHours) * time.Hour
+		if certTTL <= 0 {
+			certTTL = 24 * 365 * time.Hour // default 1 year (matches ameshkov/dnscrypt default)
+		}
+		go runDNSCryptKeyRotation(c, certTTL)
+	}
 
 	// TS-DnsOverloadProtection § 6.2: one log line per minute while the
 	// node refuses queries for overload.
@@ -810,113 +799,6 @@ func runDaemon(cfgPath string) {
 	}
 	defer bpSrv.Stop()
 
-	// M4/M8: encrypted DNS listeners (DoH/DoT/DoH3). All share a single TLS cert.
-	// A port at 0 disables that transport; all at 0 skips EncryptedServer.
-	var acmeMgr *dnsengine.AcmeManager
-	if snap.DNS.Listen.DoHPort > 0 || snap.DNS.Listen.DoTPort > 0 || node.Node.DNS.Listen.DoH3Port > 0 {
-		// Always materialise the self-signed cert: it's the ACME fallback
-		// AND it's what serves DoH during the first-boot window before
-		// autocert finishes issuing.
-		certFile, keyFile, err := dnsengine.EnsureSelfSignedCert(
-			node.Node.DataDir,
-			node.Node.DNS.TLS.CertFile,
-			node.Node.DNS.TLS.KeyFile,
-			node.Node.ID,
-		)
-		if err != nil {
-			log.Fatalf("prepare TLS cert: %v", err)
-		}
-
-		// ACME wrapper — when enabled, autocert manages the live cert.
-		// Start the HTTP-01 challenge listener BEFORE the DoH/DoT
-		// listeners so the very first cert request (lazy on handshake)
-		// can complete the challenge.
-		if acme := node.Node.DNS.TLS.Acme; acme != nil && acme.Enabled {
-			acmeMgr, err = dnsengine.NewAcmeManager(dnsengine.AcmeConfig{
-				Enabled:           true,
-				Email:             acme.Email,
-				Domains:           acme.Domains,
-				DirectoryURL:      acme.DirectoryURL,
-				HTTPChallengePort: acme.HTTPChallengePort,
-				CacheDir:          filepath.Join(node.Node.DataDir, "tls", "acme-cache"),
-				FallbackCertFile:  certFile,
-				FallbackKeyFile:   keyFile,
-			})
-			if err != nil {
-				log.Fatalf("init ACME: %v", err)
-			}
-			if err := acmeMgr.Start(); err != nil {
-				log.Fatalf("start ACME HTTP-01 listener: %v", err)
-			}
-			log.Printf("ACME enabled (directory=%s domains=%v http=%s)",
-				acmeDirectoryLabel(acme.DirectoryURL), acme.Domains, acmeMgr.Addr())
-		}
-
-		encryptedSrv, err = dnsengine.NewEncryptedServer(
-			buildDNSHandler(snap, app.GetFilterEng, queryLog, dhcpMgr, dnsCache, prom, onDeviceNew, app.GetBlockPageIP, app.GetBlockPageV6),
-			snap.DNS.Listen.DoHPort,
-			snap.DNS.Listen.DoTPort,
-			node.Node.DNS.Listen.DoH3Port,
-			certFile, keyFile,
-			acmeMgr,
-		)
-		if err != nil {
-			log.Fatalf("build encrypted DNS server: %v", err)
-		}
-		if err := encryptedSrv.Start(); err != nil {
-			log.Fatalf("start encrypted DNS server: %v", err)
-		}
-		certLabel := certFile
-		if acmeMgr != nil {
-			certLabel = "ACME-managed"
-		}
-		if snap.DNS.Listen.DoHPort > 0 {
-			log.Printf("DoH server listening on :%d (cert=%s)", snap.DNS.Listen.DoHPort, certLabel)
-		}
-		if snap.DNS.Listen.DoTPort > 0 {
-			log.Printf("DoT server listening on :%d (cert=%s)", snap.DNS.Listen.DoTPort, certLabel)
-		}
-		if node.Node.DNS.Listen.DoH3Port > 0 {
-			log.Printf("DoH3 (HTTP/3) server listening on :%d (cert=%s)", node.Node.DNS.Listen.DoH3Port, certLabel)
-		}
-	}
-
-	// M8: DNSCrypt v2 listener. Requires a keypair already replicated in Raft.
-	// If no keypair exists yet the leader will generate one on its next rotation
-	// tick; the server starts once the keys land via rebuildDNS.
-	// Guard: rebuildDNS may have already started the server during Raft state
-	// machine replay that ran before this startup path (e.g. a joining follower
-	// receiving keys via replication before reaching this point). Skip startup
-	// to avoid binding the same port twice.
-	if node.Node.DNS.Listen.DNSCryptPort > 0 {
-		if dnscryptSrv == nil {
-			if keys, kerr := c.GetDNSCryptKeys(); kerr == nil && keys != nil {
-				dnscryptSrv, err = dnsengine.NewDNSCryptServer(
-					buildDNSHandler(snap, app.GetFilterEng, queryLog, dhcpMgr, dnsCache, prom, onDeviceNew, app.GetBlockPageIP, app.GetBlockPageV6),
-					node.Node.DNS.Listen.DNSCryptPort,
-					keys.Config,
-				)
-				if err != nil {
-					log.Fatalf("build DNSCrypt server: %v", err)
-				}
-				if err := dnscryptSrv.Start(); err != nil {
-					log.Fatalf("start DNSCrypt server: %v", err)
-				}
-				log.Printf("DNSCrypt server listening on :%d", node.Node.DNS.Listen.DNSCryptPort)
-			} else {
-				log.Printf("DNSCrypt: no keypair yet — server will start after leader generates keys")
-			}
-		}
-
-		// M8: Leader-only key rotation ticker. Generates the initial keypair
-		// (first boot) and rotates it when it approaches expiry.
-		certTTL := time.Duration(node.Node.DNS.DNSCrypt.CertTTLHours) * time.Hour
-		if certTTL <= 0 {
-			certTTL = 24 * 365 * time.Hour // default 1 year (matches ameshkov/dnscrypt default)
-		}
-		go runDNSCryptKeyRotation(c, certTTL)
-	}
-
 	log.Printf("skoed M2 node %q ready (raft=%s)", node.Node.ID, node.Node.RaftAddress)
 
 	quit := make(chan os.Signal, 1)
@@ -935,16 +817,108 @@ func runDaemon(cfgPath string) {
 		}
 	}
 	dnsServer.Shutdown()
-	if encryptedSrv != nil {
-		encryptedSrv.Shutdown()
-	}
-	if dnscryptSrv != nil {
-		dnscryptSrv.Shutdown()
-	}
+	dnsDeps.Shutdown()
 	if acmeMgr != nil {
 		acmeMgr.Shutdown()
 	}
 	log.Println("done")
+}
+
+// startEncryptedDNS starts the DoH/DoT/DoH3 listeners (M4/M8) with the
+// boot handler. All share a single TLS cert. A port at 0 disables that
+// transport; with all at 0, it returns a nil server. The ACME manager is
+// returned when ACME is enabled, for shutdown.
+func startEncryptedDNS(cfg *config.Config, node *cluster.NodeYAML, handler *dnsengine.Handler) (*dnsengine.EncryptedServer, *dnsengine.AcmeManager, error) {
+	if cfg.DNS.Listen.DoHPort <= 0 && cfg.DNS.Listen.DoTPort <= 0 && node.Node.DNS.Listen.DoH3Port <= 0 {
+		return nil, nil, nil
+	}
+	// Always materialise the self-signed cert: it's the ACME fallback
+	// AND it's what serves DoH during the first-boot window before
+	// autocert finishes issuing.
+	certFile, keyFile, err := dnsengine.EnsureSelfSignedCert(
+		node.Node.DataDir,
+		node.Node.DNS.TLS.CertFile,
+		node.Node.DNS.TLS.KeyFile,
+		node.Node.ID,
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("prepare TLS cert: %w", err)
+	}
+
+	// ACME wrapper — when enabled, autocert manages the live cert.
+	// Start the HTTP-01 challenge listener BEFORE the DoH/DoT
+	// listeners so the very first cert request (lazy on handshake)
+	// can complete the challenge.
+	var acmeMgr *dnsengine.AcmeManager
+	if acme := node.Node.DNS.TLS.Acme; acme != nil && acme.Enabled {
+		acmeMgr, err = dnsengine.NewAcmeManager(dnsengine.AcmeConfig{
+			Enabled:           true,
+			Email:             acme.Email,
+			Domains:           acme.Domains,
+			DirectoryURL:      acme.DirectoryURL,
+			HTTPChallengePort: acme.HTTPChallengePort,
+			CacheDir:          filepath.Join(node.Node.DataDir, "tls", "acme-cache"),
+			FallbackCertFile:  certFile,
+			FallbackKeyFile:   keyFile,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("init ACME: %w", err)
+		}
+		if err := acmeMgr.Start(); err != nil {
+			return nil, acmeMgr, fmt.Errorf("start ACME HTTP-01 listener: %w", err)
+		}
+		log.Printf("ACME enabled (directory=%s domains=%v http=%s)",
+			acmeDirectoryLabel(acme.DirectoryURL), acme.Domains, acmeMgr.Addr())
+	}
+
+	srv, err := dnsengine.NewEncryptedServer(
+		handler,
+		cfg.DNS.Listen.DoHPort,
+		cfg.DNS.Listen.DoTPort,
+		node.Node.DNS.Listen.DoH3Port,
+		certFile, keyFile,
+		acmeMgr,
+	)
+	if err != nil {
+		return nil, acmeMgr, fmt.Errorf("build encrypted DNS server: %w", err)
+	}
+	if err := srv.Start(); err != nil {
+		return nil, acmeMgr, fmt.Errorf("start encrypted DNS server: %w", err)
+	}
+	certLabel := certFile
+	if acmeMgr != nil {
+		certLabel = "ACME-managed"
+	}
+	if cfg.DNS.Listen.DoHPort > 0 {
+		log.Printf("DoH server listening on :%d (cert=%s)", cfg.DNS.Listen.DoHPort, certLabel)
+	}
+	if cfg.DNS.Listen.DoTPort > 0 {
+		log.Printf("DoT server listening on :%d (cert=%s)", cfg.DNS.Listen.DoTPort, certLabel)
+	}
+	if node.Node.DNS.Listen.DoH3Port > 0 {
+		log.Printf("DoH3 (HTTP/3) server listening on :%d (cert=%s)", node.Node.DNS.Listen.DoH3Port, certLabel)
+	}
+	return srv, acmeMgr, nil
+}
+
+// startDNSCrypt starts the DNSCrypt v2 listener (M8) with the handler. It
+// returns nil, nil when no keypair is replicated yet: the leader generates
+// one on its next rotation tick, and the server starts on the rebuild
+// that follows.
+func startDNSCrypt(c *cluster.Cluster, handler *dnsengine.Handler, port int) (dnsListener, error) {
+	keys, err := c.GetDNSCryptKeys()
+	if err != nil || keys == nil {
+		return nil, nil
+	}
+	srv, err := dnsengine.NewDNSCryptServer(handler, port, keys.Config)
+	if err != nil {
+		return nil, fmt.Errorf("build DNSCrypt server: %w", err)
+	}
+	if err := srv.Start(); err != nil {
+		return nil, err
+	}
+	log.Printf("DNSCrypt server listening on :%d", port)
+	return srv, nil
 }
 
 // acmeDirectoryLabel returns the directory URL or "Let's Encrypt (production)"
