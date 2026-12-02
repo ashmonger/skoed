@@ -610,11 +610,21 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
   rejoin or a restart), so blocked names resolve for a few seconds
 - [x] Specs — DNS overload protection: functional spec validated by the
   UoR — 2026-11-27
-- [ ] DNS overload protection (v0.6.0): technical spec and the 8
+- [x] DNS overload protection (v0.6.0): technical spec and the 8
   acceptance tests (`tests/acceptance/dns_overload_protection_test.go`,
   CI job `acceptance-overload`) validated by the UoR — 2026-11-27;
-  `tools/dnsload` done; next implementation, then default capacity
-  measured on 2 cores / 2 GB (branch `feature/dns-overload-protection`)
+  `tools/dnsload` done; implementation merged to master (PR #6, 9104427)
+- [x] DNS overload protection — default capacity measured on 2 cores /
+  2 GB: 37,000 qps, set as `DefaultDNSCapacityQPS` and recorded in
+  TS-DnsOverloadProtection § 9.1 — 2026-12-02
+- [x] DNS overload protection — embedded SPA bundle rebuilt with the
+  "DNS capacity (queries per second)" field — 2026-12-02
+- [x] DNS overload protection — demo note
+  `demos/dns-overload-protection/DEMO_NOTE.md` — 2026-12-02
+- [x] DNS overload protection — v0.6.0 release notes and the "DNS
+  capacity" section of `docs/src/configuration/dns.md` — 2026-12-02
+- [ ] Release v0.6.0 — UoR validation of the demo note, merge of
+  `skoed-release-060` to master, tag
 - [ ] Stats — each flush within an hour (every 60 s) overwrites the stored
   hourly aggregate: `CmdStatsCommitHour` does a `Put` on (node,
   hourStart), so the stored hour holds only the last flush window's
@@ -660,8 +670,8 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
   `systemctl start skoed`, wait until it has rejoined, delete
   `raft/raft-log.bolt.pre-compact`. Then lower the CTs back from 2 GB
 - [x] Scripts — `scripts/proxmox-create.sh`, `proxmox-create-alpine.sh` and
-  `proxmox-cluster.sh` default `SKOED_VERSION` to 0.5.3 (0.4.4 → 0.5.1
-  → 0.5.2 → 0.5.3) — 2026-12-01
+  `proxmox-cluster.sh` default `SKOED_VERSION` to 0.6.0 (0.4.4 → 0.5.1
+  → 0.5.2 → 0.5.3 → 0.6.0) — 2026-12-02
 - [ ] Releases — an empty `v0.5.0` draft may be left over from the failed
   release run 40; delete it on GitHub if present
 - [x] Release v0.5.1 — mTLS across hosts, DNS hot path, startup address
@@ -680,8 +690,8 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
   .deb upgrade has it enabled and running after the upgrade and after a
   reboot (`specs/functional/native-packaging.feature`)
 - [ ] Packaging — demo note and UoR validation of the package upgrade fix
-- [ ] Release v0.5.3 — hotfix: package upgrade disables the service
-  (branch fix/package-enable)
+- [x] Release v0.5.3 — hotfix: package upgrade disables the service
+  (branch fix/package-enable) — tagged 2026-12-02 (da8a584)
 - [ ] Ops — the live DNS outage of 2026-11-29 → 2026-12-01 went unnoticed
   for 2 days: add monitoring/alerting (e.g. the beszel instance on pve0)
   for DNS answers on 192.168.1.6/.7
@@ -699,6 +709,10 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
 - [ ] Spec — retroactive scenario for the IPv4-only fallback when IPv6 is
   unavailable (`FS-DualStackDnsIPv4OnlyWhenIPv6Unavailable`), owed by
   `decisions/20261202-DirectFixDualStackDnsBind.md`
+- [ ] Cluster — joining a node with mTLS fails when the leader is not the
+  bootstrap node: `mtls-bootstrap status 500: {"error":"read CA key: open
+  /var/lib/skoed/tls/cluster/ca.key: no such file or directory"}`; only
+  the bootstrap node holds `ca.key` (seen 2026-12-02 on the perf cluster)
 
 ## Backlog
 
