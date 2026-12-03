@@ -58,7 +58,7 @@
 
 - Critical path: the two prerequisite branches merged → technical spec validation → acceptance tests → implementation → demo note
 - Owners: implementation by agents on the feature branch; validations by the UoR
-- Blockers: none; remaining points R-1 to R-3 of TS § 12 to confirm before the join client of TS § 7.3
+- Blockers: none (remaining points R-1 to R-3 of TS § 12 confirmed as written by the UoR, 2026-12-03)
 - Risks:
   - A restarted node that gets no read index from the leader within 20 s answers from the state it had when it stopped, without the entries committed while it was down (TS § 9).
   - The start-time state and a rejoining node depend on the bbolt copy in a snapshot, made today without a read transaction (TS § 9). Response: OQ-12 A, the first implementation slice.

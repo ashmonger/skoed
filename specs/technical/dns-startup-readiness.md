@@ -1733,8 +1733,8 @@ Decided (UoR, 2026-12-03): A.
 ### Remaining points after the decisions
 
 These follow from OQ-5 A and were not part of the questions. § 7.3
-describes the option marked "in the spec"; the UoR may change it
-before the implementation.
+describes the option marked "in the spec". The UoR confirmed all three
+as written on 2026-12-03.
 
 **R-1 — Peer addresses given as host names.** A joining node fetches
 T from `LeaderAPIAddress()`, the leader's `peer_api_address` from the
@@ -1745,18 +1745,19 @@ names only through this node, both fail while the node refuses, and a
 covers the leader address of the join payload only), and the
 documentation says peer addresses are given as IP addresses. Other
 option: use the dialer of § 7.3 in `PeerHTTPClient` while the node is
-`starting`.
+`starting`. Confirmed (UoR, 2026-12-03): as in the spec.
 
 **R-2 — Fallback or replacement.** The UoR's statement of the
 decision says the upstreams are used "instead of the system resolver";
 the text of option A says "when the system resolver fails". In the
 spec: the fallback, so that names known only to `/etc/hosts` or to a
 LAN DNS server other than skoed still resolve as today. Other option:
-the upstreams only.
+the upstreams only. Confirmed (UoR, 2026-12-03): as in the spec.
 
 **R-3 — Public resolvers on a node in recursive mode.** With no plain
 entry in `dns.upstream_resolvers` (the default `recursive` mode has
 none), the leader's host name is sent to the public resolvers of
 `config.Defaults`. In the spec: accepted, and the log line names the
 resolver that answered. Other option: resolve the name from the root
-servers with skoed's own recursive resolver.
+servers with skoed's own recursive resolver. Confirmed (UoR,
+2026-12-03): as in the spec.
