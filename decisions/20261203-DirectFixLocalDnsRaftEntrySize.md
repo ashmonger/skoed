@@ -79,6 +79,11 @@ cluster reference `FS-ClusterConfigSyncLocalDns`.
 
 ## Consequences
 
+* The acceptance module `tests/acceptance` depends on
+  `go.etcd.io/bbolt` v1.5.0, the version the daemon already uses, so
+  `TestClusterConfigSyncLocalDnsRaftEntrySize` can read the Raft log of
+  a stopped node (AGENTS.md Rule 11; approved by the UoR on
+  2026-12-03).
 * A local DNS create commits 161 bytes, an update 142 bytes and a delete
   63 bytes, with 1 or with 10,000 stored entries. Through the API, a
   create adds 537 bytes to the Raft log with 0 to 49 stored entries and
