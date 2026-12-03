@@ -47,6 +47,8 @@ type dnsWiring struct {
 	// returns nil, nil when no keypair is replicated yet. It is nil when
 	// the node has no DNSCrypt port.
 	startDNSCrypt func(*dnsengine.Handler) (dnsListener, error)
+	// dnscryptPort is the DNSCrypt port, for the log lines.
+	dnscryptPort int
 	// shutdownPlain stops the plain UDP/TCP server.
 	shutdownPlain func()
 
@@ -113,6 +115,8 @@ func (w *dnsWiring) Boot(start func(*config.Config, *dnsengine.Handler) (dnsList
 		}
 		if dc == nil {
 			log.Printf("DNSCrypt: no keypair yet — server will start after leader generates keys")
+		} else {
+			log.Printf("DNSCrypt server listening on :%d", w.dnscryptPort)
 		}
 		w.dnscrypt = dc
 	}
@@ -144,6 +148,7 @@ func (w *dnsWiring) Rebuild(cfg *config.Config) error {
 			log.Printf("DNSCrypt: deferred start failed: %v", err)
 		} else if dc != nil {
 			w.dnscrypt = dc
+			log.Printf("DNSCrypt server listening on :%d (keys replicated after start)", w.dnscryptPort)
 		}
 	}
 	return w.rebuildPlain(cfg.DNS, handler)

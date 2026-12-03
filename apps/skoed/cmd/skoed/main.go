@@ -387,6 +387,7 @@ func runDaemon(cfgPath string) {
 	dnsDeps.rebuildPlain = dnsServer.Rebuild
 	dnsDeps.shutdownPlain = dnsServer.Shutdown
 	if port := node.Node.DNS.Listen.DNSCryptPort; port > 0 {
+		dnsDeps.dnscryptPort = port
 		dnsDeps.startDNSCrypt = func(h *dnsengine.Handler) (dnsListener, error) {
 			return startDNSCrypt(c, h, port)
 		}
@@ -914,7 +915,6 @@ func startDNSCrypt(c *cluster.Cluster, handler *dnsengine.Handler, port int) (dn
 	if err := srv.Start(); err != nil {
 		return nil, err
 	}
-	log.Printf("DNSCrypt server listening on :%d", port)
 	return srv, nil
 }
 
