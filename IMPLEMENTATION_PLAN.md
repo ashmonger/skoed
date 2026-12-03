@@ -41,6 +41,29 @@
 
 ---
 
+## Delivery slice — DNS startup readiness
+- Planning scope: DNS startup readiness, branch `feature/dns-startup-readiness`, release to be set by the UoR
+- Roadmap links: demos/perf-5node-lxc/REPORT.md T8 and Findings 2; TODO.md "DNS — a node answers queries before its blocklists are loaded"
+- Scope summary: A starting node refuses DNS queries on every transport (REFUSED, the response of the overload protection) until the DNS servers are started, the last replicated change is processed, its configuration is settled (caught up with the leader, or 20 s with Raft state on disk and no leader) and every URL list with a content version has a copy in the engine or has been waited for 60 s. The cluster status shows `dns_state` per node, read from each node; the node logs when it starts answering.
+- Functional spec: specs/functional/dns-startup-readiness.feature (validated 2026-12-03)
+- Technical spec: specs/technical/dns-startup-readiness.md (TS-DnsStartupReadiness, draft), management-api.openapi.yaml (`ClusterNode.dns_state`)
+- Depends on: `fix/rebuilddns-race` (`dnsWiring`) and `fix/blocklist-format-and-delete` (`Cluster.CaughtUp`) merged first
+
+| Order | Step | Outcome | Depends on | FSIDs | TSIDs | Acceptance tests | Status |
+|-------|------|---------|-----------|-------|-------|-----------------|--------|
+| 1 | Technical spec validation | UoR validates TS-DnsStartupReadiness and answers its 8 open questions (TS § 12) | Functional spec validated | all 7 FS-DnsStartup* | TS-DnsStartupReadiness | — | Awaiting UoR |
+| 2 | Acceptance tests | One test file covering the 7 FSIDs (TS § 11); existing tests that wait for any DNS answer after a restart wait for an answer other than REFUSED; UoR validates them | Step 1 | all 7 FS-DnsStartup* | TS-DnsStartupReadiness | tests/acceptance/dns_startup_readiness_test.go | Planned |
+| 3 | Implementation | `Readiness` gate in the UDP reader and in front of the other transports, `fsm.notified` and `Cluster.SubscribersCurrent`, `Engine.MissingContent`, readiness tracker with the 20 s and 60 s bounds, log lines, `dns_state` in the cluster status and `cluster/self`; acceptance tests green, refactoring phase done | Step 2 | all 7 FS-DnsStartup* | TS-DnsStartupReadiness | tests/acceptance/dns_startup_readiness_test.go | Planned |
+| 4 | Demo note | Bench run of FS-DnsStartupFilteredAfterRejoin with 2.8M domains on 2 cores / 2 GB (per OQ-7), implemented and not implemented scope, limitations; UoR validates | Step 3 | all 7 FS-DnsStartup* | TS-DnsStartupReadiness | — | Planned |
+
+- Critical path: the two prerequisite branches merged → technical spec validation → acceptance tests → implementation → demo note
+- Owners: implementation by agents on the feature branch; validations by the UoR
+- Blockers: the 8 open questions of TS § 12
+- Risks:
+  - A restarted node that does not hear from a reachable leader within 20 s answers from its last Raft snapshot, which can miss the last entries (TS § 9). Response: OQ-1 option B (restore the committed log at start).
+
+---
+
 ## Previous milestone — Milestone 1 (DONE)
 - Planning scope: Milestone 1 — Single Node Foundation
 - Roadmap links: ROADMAP.md § Milestone 1

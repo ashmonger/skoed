@@ -576,6 +576,21 @@ components:
             in_sync     — commit_index matches the leader
             behind      — commit_index < leader's, follower is still catching up
             unreachable — no Raft heartbeat for > 3× heartbeat interval
+        dns_state:
+          type: string
+          enum: [starting, ready]
+          readOnly: true
+          x-tsid: TS-DnsStartupReadiness
+          x-fsid-links:
+            - FS-DnsStartupStateVisible
+            - FS-DnsStartupMissingListDoesNotBlockForever
+          description: |
+            starting — the node refuses DNS queries until its lists are loaded
+            ready    — the node answers DNS queries
+            Read from the node itself: the answering node's own state for
+            its entry, the peer's answer to the status probe for the
+            others. Absent when the peer is unreachable or runs a version
+            that does not report it.
 
     ClusterStatus:
       type: object
