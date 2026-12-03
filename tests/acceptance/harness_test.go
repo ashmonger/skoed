@@ -194,18 +194,49 @@ type tailBuffer struct {
 	mu      sync.Mutex
 	lines   []string
 	partial string
+	// watched holds the lines that contain one of watchedLines, for the whole
+	// life of the process, up to watchedLinesMax.
+	watched []string
 }
+
+// watchedLines are substrings of the output lines a tailBuffer keeps past the
+// tail, so a test can check a line logged early in a busy process.
+var watchedLines = []string{"blocklistsync: copy "}
+
+const watchedLinesMax = 1000
 
 func (b *tailBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	parts := strings.Split(b.partial+string(p), "\n")
 	b.partial = parts[len(parts)-1]
+	for _, line := range parts[:len(parts)-1] {
+		for _, s := range watchedLines {
+			if strings.Contains(line, s) && len(b.watched) < watchedLinesMax {
+				b.watched = append(b.watched, line)
+				break
+			}
+		}
+	}
 	b.lines = append(b.lines, parts[:len(parts)-1]...)
 	if extra := len(b.lines) - outputTailLines; extra > 0 {
 		b.lines = append(b.lines[:0], b.lines[extra:]...)
 	}
 	return len(p), nil
+}
+
+// WatchedLines returns the complete lines written so far that contain s, which
+// must be one of watchedLines.
+func (b *tailBuffer) WatchedLines(s string) []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []string
+	for _, line := range b.watched {
+		if strings.Contains(line, s) {
+			out = append(out, line)
+		}
+	}
+	return out
 }
 
 // String returns the kept lines, each prefixed with two spaces.

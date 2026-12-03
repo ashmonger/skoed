@@ -10,6 +10,10 @@
 //   FS-BlocklistRefresh (skipped: requires network), FS-BlocklistAddFromUrl (skipped: requires network),
 //   FS-BlocklistParseHostsFormat, FS-BlocklistParseAskoedFormat, FS-BlocklistStats,
 //   FS-BlocklistWildcardEntry,
+//   FS-BlocklistParseAskoedFormat and FS-BlocklistRemove on URL lists
+//   (TestBlocklistAutoFormatAdblockHeader ← 1-node cluster,
+//   TestBlocklistRemoveDeletesCopyOnEveryNode and
+//   TestBlocklistRemoveThenRestartDoesNotCopy ← 3-node),
 //   FS-AllowlistAddDomain, FS-AllowlistOverridesBlocklist, FS-AllowlistRemoveDomain,
 //   FS-AllowlistWildcardEntry, FS-AllowlistDoesNotAffectUnblockedDomains
 
@@ -19,7 +23,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -540,6 +548,165 @@ func TestAllowlistDoesNotAffectUnblockedDomains(t *testing.T) {
 	r := dnsQuery(t, n.DNSAddr, "safe.example.com", dns.TypeA)
 	assertRcode(t, r, dns.RcodeSuccess)
 	assertAnswerA(t, r, "93.184.216.34")
+}
+
+// ── URL blocklists: auto format and removal ──────────────────────────────
+
+// oisdHead is the start of https://big.oisd.nl, a list in Adblock Plus
+// format: an "[Adblock Plus]" header, "!" comments, then "||domain^" rules.
+var oisdHead = []string{
+	"[Adblock Plus]",
+	"! Version: 202612020101",
+	"! Title: oisd big",
+	"! Description: Block Ads, (Mobile) App Ads, Tracking, CryptoJacking, Homograph attacks, Malware, Phishing, Scam",
+	"! Syntax: AdBlock",
+	"! Entries: 3",
+	"! Last modified: 2026-12-02T01:01:01+0000",
+	"! Expires: 1 hours",
+	"! Homepage: https://oisd.nl",
+	"",
+	"||ads.oisd-sample.test^",
+	"||tracker.oisd-sample.test^",
+	"||" + bcdTracker + "^",
+}
+
+// @fsid:FS-BlocklistAddFromUrl
+// @fsid:FS-BlocklistParseAskoedFormat
+// A URL list in Adblock Plus format downloaded in the "auto" format loads
+// its rules and nothing from its header or comment lines.
+func TestBlocklistAutoFormatAdblockHeader(t *testing.T) {
+	t.Parallel()
+	ls := startListServer(t, oisdHead)
+	c := startClusterWithEnv(t, 1, bcdEnv)
+	n := c.Leader(t)
+
+	resp := n.apiDo(t, http.MethodPost, "/api/v1/blocklists", mustJSON(t, map[string]any{
+		"id":           "oisd",
+		"name":         "OISD sample",
+		"enabled":      true,
+		"block_policy": "null",
+		"source":       map[string]string{"type": "url", "url": ls.URL, "format": "auto"},
+	}))
+	if body := readBody(t, resp); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create URL blocklist: status %d, body %s", resp.StatusCode, body)
+	}
+
+	waitFor(t, 30*time.Second, func() bool {
+		v, ok := getBlocklist(t, n, "oisd")
+		return ok && v.ContentSHA256 != ""
+	}, "list %q not downloaded", "oisd")
+	if v, _ := getBlocklist(t, n, "oisd"); v.DomainCount != 3 {
+		t.Errorf("domain_count %d, want 3 (the three rules, no header or comment line)", v.DomainCount)
+	}
+	if !isBlocked(t, n, bcdTracker) {
+		t.Errorf("%s is not blocked", bcdTracker)
+	}
+}
+
+// blRemoveCopyGone reports whether n holds no file for list id.
+func blRemoveCopyGone(t *testing.T, n *ClusterNode, id string) bool {
+	t.Helper()
+	_, err := os.Stat(filepath.Join(n.DataDir, "blocklists", id+".list"))
+	return os.IsNotExist(err)
+}
+
+// blRemoveAllCopiesGone waits until no node of c holds a file for list id.
+func blRemoveAllCopiesGone(t *testing.T, c *Cluster, id string, within time.Duration) {
+	t.Helper()
+	waitFor(t, within, func() bool {
+		for _, n := range c.nodes {
+			if !blRemoveCopyGone(t, n, id) {
+				return false
+			}
+		}
+		return true
+	}, "the file of %q is still on disk on a node", id)
+}
+
+// @fsid:FS-BlocklistRemove
+// Removing a URL list removes its downloaded copy on every node at once.
+func TestBlocklistRemoveDeletesCopyOnEveryNode(t *testing.T) {
+	t.Parallel()
+	c, ls := bcdBackground(t)
+	leader := c.Leader(t)
+	bcdCreate(t, leader, ls.URL, 0)
+	bcdWaitAllCurrent(t, c, bcdListID, 30*time.Second)
+
+	resp := leader.apiDo(t, http.MethodDelete, "/api/v1/blocklists/"+bcdListID, "")
+	assertStatus(t, resp, http.StatusNoContent)
+	resp.Body.Close()
+
+	blRemoveAllCopiesGone(t, c, bcdListID, 10*time.Second)
+}
+
+// @fsid:FS-BlocklistRemove
+// A node restarted after a URL list was removed does not ask the leader for
+// it: its state restored from a Raft snapshot taken before the removal
+// still has the list until the node has applied the log. The restarted
+// nodes still copy a list added after the restart.
+func TestBlocklistRemoveThenRestartDoesNotCopy(t *testing.T) {
+	t.Parallel()
+	c, ls := bcdBackground(t)
+	leader := c.Leader(t)
+	bcdCreate(t, leader, ls.URL, 0)
+	bcdWaitAllCurrent(t, c, bcdListID, 30*time.Second)
+
+	// Take a Raft snapshot holding the list on every node: hashicorp/raft
+	// snapshots once more than 64 entries are applied since the last one.
+	marks := map[string]int{}
+	for _, n := range c.nodes {
+		idx, ok := raftIndexes(t, n)
+		if !ok {
+			t.Fatalf("cluster status of %s does not expose raft indexes", n.NodeID)
+		}
+		marks[n.NodeID] = idx.Last
+	}
+	for i := 0; i < 80; i++ {
+		addInlineBlocklist(t, leader.Node, fmt.Sprintf("filler-%02d", i), []string{fmt.Sprintf("filler-%02d.example.test", i)}, "")
+	}
+	for _, n := range c.nodes {
+		waitFor(t, bcdSnapshotWait, func() bool {
+			idx, ok := raftIndexes(t, n)
+			return ok && idx.Snapshot > marks[n.NodeID]
+		}, "no Raft snapshot after index %d on %s", marks[n.NodeID], n.NodeID)
+	}
+
+	resp := leader.apiDo(t, http.MethodDelete, "/api/v1/blocklists/"+bcdListID, "")
+	assertStatus(t, resp, http.StatusNoContent)
+	resp.Body.Close()
+	// Before the fix, a copy written in the last minute was kept for up to
+	// a minute: wait it out, so the restart below starts with no copy.
+	blRemoveAllCopiesGone(t, c, bcdListID, 90*time.Second)
+
+	for i := range c.nodes {
+		c.KillNode(t, i)
+	}
+	for i := range c.nodes {
+		c.RestartNode(t, i)
+	}
+	c.WaitConverged(t)
+	time.Sleep(3 * time.Second) // a few 1 s sync passes
+
+	// The fetch failure metric is only exported for lists that exist, so
+	// the attempts are read from the log ("no leader" before an election,
+	// "leader answered 404" after).
+	for _, n := range c.nodes {
+		if lines := n.Node.output.WatchedLines(`blocklistsync: copy "` + bcdListID + `"`); len(lines) > 0 {
+			t.Errorf("%s tried to copy the removed list %q after the restart:\n  %s", n.NodeID, bcdListID, strings.Join(lines, "\n  "))
+		}
+		if !blRemoveCopyGone(t, n, bcdListID) {
+			t.Errorf("the file of %q is on disk on %s after the restart", bcdListID, n.NodeID)
+		}
+	}
+
+	// The restarted nodes still copy a list added after the restart: the
+	// sync passes are not held back for good.
+	const lateID = "late"
+	resp = createURLBlocklist(t, c.Leader(t), lateID, ls.URL, 0)
+	if body := readBody(t, resp); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create URL blocklist %q: status %d, body %s", lateID, resp.StatusCode, body)
+	}
+	bcdWaitAllCurrent(t, c, lateID, 30*time.Second)
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
