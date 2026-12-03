@@ -586,8 +586,13 @@ func runDaemon(cfgPath string) {
 	// handler. Simplest: have the aggregator pull from queryLog via Observe
 	// calls wired from the DNS handler. The aggregator is started even on
 	// non-leaders; it silently no-ops the commit until leadership arrives.
+	lastFlushSeq, err := c.Store().LastFlushSeq(node.Node.ID)
+	if err != nil {
+		log.Printf("aggregator: read the last flush sequence: %v", err)
+	}
 	agg := dlog.NewAggregator(dlog.AggregatorConfig{
-		NodeID: node.Node.ID,
+		NodeID:       node.Node.ID,
+		LastFlushSeq: lastFlushSeq,
 	}, c)
 	agg.Start()
 	defer agg.Stop()

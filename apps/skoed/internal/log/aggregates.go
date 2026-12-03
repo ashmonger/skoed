@@ -25,11 +25,16 @@ type AggregatorConfig struct {
 	NodeID        string
 	FlushInterval time.Duration // default 60s
 	TopN          int           // default 20
+	// LastFlushSeq is the highest FlushSeq of this node's rows in the local
+	// replica at start. Every FlushSeq of the aggregator is above it, so a
+	// clock that went back across a restart cannot make the FSM skip a new
+	// flush as already applied.
+	LastFlushSeq int64
 }
 
 // retryBackoff is how long the Aggregator waits before retrying a failed
-// Raft commit (e.g. leadership lost mid-flush, Raft busy). The bucket is
-// retained across the wait so no counters are lost.
+// Raft commit (e.g. leadership lost mid-flush, Raft busy). The failed
+// aggregate is kept across the wait so no counters are lost.
 const retryBackoff = 30 * time.Second
 
 // tickInterval is how often the flusher goroutine wakes to check whether
@@ -38,15 +43,20 @@ const tickInterval = 1 * time.Second
 
 // Aggregator builds hourly cluster-wide query stats. Each node runs one.
 // The current hour bucket lives in memory; on flush it is encoded as a
-// cluster.HourAggregate and committed via Raft so every node ends up with
-// a replicated stats/{node_id}/{hour_unix} entry.
+// cluster.HourAggregate and committed via Raft, and the FSM adds it to the
+// replicated stats/{node_id}/{hour_unix} row on every node.
 type Aggregator struct {
 	cfg       AggregatorConfig
 	committer Committer
 
-	mu             sync.Mutex
-	bucket         *hourBucket
+	mu     sync.Mutex
+	bucket *hourBucket
+	// pending is the aggregate whose commit failed. It is resent unchanged,
+	// with its FlushSeq, before any newer counters, so the FSM can skip it
+	// if the failed commit was applied after all.
+	pending        *cluster.HourAggregate
 	nextRetryAfter time.Time // zero means no pending retry
+	lastFlushSeq   int64
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -84,7 +94,7 @@ func NewAggregator(cfg AggregatorConfig, committer Committer) *Aggregator {
 		cfg.FlushInterval = 60 * time.Second
 	}
 	if cfg.TopN <= 0 {
-		cfg.TopN = 20
+		cfg.TopN = cluster.DefaultAggregateTopN
 	}
 	if os.Getenv("SKOED_TEST_MODE") == "1" {
 		if v := os.Getenv("SKOED_TEST_AGGREGATE_FLUSH_SECONDS"); v != "" {
@@ -94,10 +104,11 @@ func NewAggregator(cfg AggregatorConfig, committer Committer) *Aggregator {
 		}
 	}
 	return &Aggregator{
-		cfg:       cfg,
-		committer: committer,
-		stopCh:    make(chan struct{}),
-		doneCh:    make(chan struct{}),
+		cfg:          cfg,
+		committer:    committer,
+		lastFlushSeq: cfg.LastFlushSeq,
+		stopCh:       make(chan struct{}),
+		doneCh:       make(chan struct{}),
 	}
 }
 
@@ -159,27 +170,40 @@ func (a *Aggregator) run() {
 	}
 }
 
-// tryFlush evaluates whether the current bucket is due to be flushed and,
-// if so, commits it via Raft. The decision is:
+// tryFlush first resends the aggregate of a failed commit, if any, once
+// retryBackoff has elapsed. Then it evaluates whether the current bucket is
+// due to be flushed and, if so, commits it via Raft. The decision is:
 //   - hour boundary crossed since the bucket opened, OR
 //   - flushInterval elapsed since the bucket opened.
 //
 // The due bucket is detached under the lock, so Observe starts a new one
-// and the detached bucket's maps are read by this goroutine only.
-// On commit failure, the detached bucket is merged back and retried after
-// retryBackoff. On stop=true, we attempt one final flush regardless of
-// cadence.
+// and the detached bucket's maps are read by this goroutine only. Each
+// flush gets a FlushSeq, and the FSM adds the flush to the stored hour
+// unless it already applied that FlushSeq. On commit failure, the
+// aggregate is kept as is and resent after retryBackoff, before any newer
+// counters: adding the newer counters to it would count them twice, or
+// not at all, if the failed commit was applied after all (e.g. a timeout
+// on the caller's side). On stop=true, we attempt one final flush
+// regardless of cadence and backoff.
 func (a *Aggregator) tryFlush(now time.Time, stop bool) {
+	a.mu.Lock()
+	if !stop && !a.nextRetryAfter.IsZero() && now.Before(a.nextRetryAfter) {
+		a.mu.Unlock()
+		return
+	}
+	pending := a.pending
+	a.mu.Unlock()
+
+	if pending != nil && !a.commit(*pending, now) {
+		return
+	}
+
 	a.mu.Lock()
 	if a.bucket == nil || a.bucket.total == 0 {
 		a.mu.Unlock()
 		return
 	}
 	if !stop {
-		if !a.nextRetryAfter.IsZero() && now.Before(a.nextRetryAfter) {
-			a.mu.Unlock()
-			return
-		}
 		hourBoundary := now.Truncate(time.Hour).After(a.bucket.hourStart)
 		intervalElapsed := now.Sub(a.bucket.openedAt) >= a.cfg.FlushInterval
 		if !hourBoundary && !intervalElapsed {
@@ -189,56 +213,52 @@ func (a *Aggregator) tryFlush(now time.Time, stop bool) {
 	}
 	bucket := a.bucket
 	a.bucket = nil
+	seq := a.nextFlushSeq(now)
 	a.mu.Unlock()
 
+	a.commit(a.buildAggregate(bucket, seq), now)
+}
+
+// commit sends agg and reports whether it succeeded. On failure, agg is
+// kept for a retry after retryBackoff.
+func (a *Aggregator) commit(agg cluster.HourAggregate, now time.Time) bool {
 	// CommitHourlyAggregate handles leader vs follower internally: on the
 	// leader it Raft-applies; on a follower it HTTPs the aggregate to the
 	// leader's internal endpoint, authenticated with the replicated cluster
 	// secret. So this code path is uniform regardless of role.
-	agg := a.buildAggregate(bucket)
 	err := a.committer.CommitHourlyAggregate(agg)
 
-	if err != nil {
-		// Put the counters back and back off. Common case: lost leadership
-		// between the IsLeader check and the apply, or Raft is busy.
-		a.mu.Lock()
-		a.restore(bucket)
-		a.nextRetryAfter = now.Add(retryBackoff)
-		a.mu.Unlock()
-		stdlog.Printf("aggregator: commit hourly aggregate failed (will retry in %s): %v", retryBackoff, err)
-		return
-	}
-
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err != nil {
+		// Common case: lost leadership between the IsLeader check and the
+		// apply, or Raft is busy.
+		a.pending = &agg
+		a.nextRetryAfter = now.Add(retryBackoff)
+		stdlog.Printf("aggregator: commit hourly aggregate failed (will retry in %s): %v", retryBackoff, err)
+		return false
+	}
+	a.pending = nil
 	a.nextRetryAfter = time.Time{}
-	a.mu.Unlock()
+	return true
 }
 
-// restore makes the detached bucket b current again after a failed commit,
-// adding the counters Observe recorded in the meantime. b keeps its
-// hourStart and openedAt, so the retry cadence and the hour the counters
-// are attributed to are the same as if b had never been detached. Must be
-// called with a.mu held.
-func (a *Aggregator) restore(b *hourBucket) {
-	if cur := a.bucket; cur != nil {
-		b.total += cur.total
-		b.blocked += cur.blocked
-		b.forwarded += cur.forwarded
-		b.cached += cur.cached
-		b.local += cur.local
-		for name, n := range cur.domains {
-			b.domains[name] += n
-		}
-		for name, n := range cur.clients {
-			b.clients[name] += n
-		}
+// nextFlushSeq returns the FlushSeq of a new flush: the flush time in
+// nanoseconds, raised above the previous FlushSeq (or the seed from
+// cfg.LastFlushSeq) if needed, so it increases within the process and
+// across restarts. Must be called with a.mu held.
+func (a *Aggregator) nextFlushSeq(now time.Time) int64 {
+	seq := now.UnixNano()
+	if seq <= a.lastFlushSeq {
+		seq = a.lastFlushSeq + 1
 	}
-	a.bucket = b
+	a.lastFlushSeq = seq
+	return seq
 }
 
 // buildAggregate converts the in-memory bucket into the wire-format
 // HourAggregate, applying top-N truncation to the domain and client maps.
-func (a *Aggregator) buildAggregate(b *hourBucket) cluster.HourAggregate {
+func (a *Aggregator) buildAggregate(b *hourBucket, seq int64) cluster.HourAggregate {
 	return cluster.HourAggregate{
 		NodeID:     a.cfg.NodeID,
 		HourStart:  b.hourStart.Unix(),
@@ -249,6 +269,8 @@ func (a *Aggregator) buildAggregate(b *hourBucket) cluster.HourAggregate {
 		Local:      b.local,
 		TopDomains: topN(b.domains, a.cfg.TopN),
 		TopClients: topN(b.clients, a.cfg.TopN),
+		FlushSeq:   seq,
+		TopN:       a.cfg.TopN,
 	}
 }
 

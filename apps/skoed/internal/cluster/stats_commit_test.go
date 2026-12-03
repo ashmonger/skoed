@@ -229,3 +229,23 @@ func TestStatsCommitHourSnapshotRoundTrip(t *testing.T) {
 		t.Errorf("FlushSeq = %d, want 30", got.FlushSeq)
 	}
 }
+
+// LastFlushSeq returns the highest FlushSeq of the node's rows, over all
+// hours, and ignores the other nodes' rows.
+func TestStoreLastFlushSeq(t *testing.T) {
+	s := openTestStore(t)
+	if got, err := s.LastFlushSeq("node-1"); err != nil || got != 0 {
+		t.Fatalf("LastFlushSeq on an empty store = %d, %v, want 0, nil", got, err)
+	}
+	commitHour(t, s, flush(300, 1, 0, 1, 0, 0, nil, nil))
+	earlier := flush(200, 1, 0, 1, 0, 0, nil, nil)
+	earlier.HourStart = testHour - 3600
+	commitHour(t, s, earlier)
+	other := flush(900, 1, 0, 1, 0, 0, nil, nil)
+	other.NodeID = "node-2"
+	commitHour(t, s, other)
+
+	if got, err := s.LastFlushSeq("node-1"); err != nil || got != 300 {
+		t.Fatalf("LastFlushSeq(node-1) = %d, %v, want 300, nil", got, err)
+	}
+}

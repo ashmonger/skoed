@@ -392,17 +392,7 @@ func (s *Store) applyTx(tx *bolt.Tx, cmd Command) error {
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
 			return err
 		}
-		nodeBucket, err := tx.Bucket(bucketStats).CreateBucketIfNotExists([]byte(p.NodeID))
-		if err != nil {
-			return err
-		}
-		v, err := json.Marshal(p.Aggregate)
-		if err != nil {
-			return err
-		}
-		key := make([]byte, 8)
-		binary.BigEndian.PutUint64(key, uint64(p.HourUnix))
-		return nodeBucket.Put(key, v)
+		return applyStatsCommitHour(tx, p)
 
 	case CmdStatsPrune:
 		var p StatsPrunePayload

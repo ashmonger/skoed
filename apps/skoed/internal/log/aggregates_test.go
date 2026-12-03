@@ -380,3 +380,39 @@ func TestAggregatorStoredHourEqualsTrueTotalAfterFailedCommits(t *testing.T) {
 		t.Fatalf("stored total = %d, want %d (every observed query once)", got, observed)
 	}
 }
+
+// A node restarts with its clock behind the FlushSeq stored in its row for
+// the current hour (e.g. an NTP step back). Seeded with the stored
+// sequence, the new aggregator's flushes are still added to the row.
+func TestAggregatorSeededFlushSeqSurvivesClockStepBack(t *testing.T) {
+	s, err := cluster.OpenStore(filepath.Join(t.TempDir(), "store.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	sc := &storeCommitter{store: s}
+
+	// Before the restart: one flush with the clock an hour ahead.
+	before := NewAggregator(AggregatorConfig{NodeID: "n1", FlushInterval: time.Minute, TopN: 20}, sc)
+	for i := 0; i < 3; i++ {
+		before.Observe("10.0.0.1", "a.example.com", OutcomeForwarded)
+	}
+	_, _, openedAt, _ := before.bucketState()
+	before.tryFlush(openedAt.Add(time.Hour), false)
+
+	last, err := s.LastFlushSeq("n1")
+	if err != nil || last == 0 {
+		t.Fatalf("LastFlushSeq = %d, %v, want the stored sequence", last, err)
+	}
+
+	// After the restart, the clock is back to the real time.
+	after := NewAggregator(AggregatorConfig{NodeID: "n1", FlushInterval: time.Minute, TopN: 20, LastFlushSeq: last}, sc)
+	for i := 0; i < 2; i++ {
+		after.Observe("10.0.0.1", "a.example.com", OutcomeForwarded)
+	}
+	after.tryFlush(time.Now(), true)
+
+	if got := sc.storedTotal(t, "n1"); got != 5 {
+		t.Fatalf("stored total = %d, want 5 (the flush after the restart is added)", got)
+	}
+}
