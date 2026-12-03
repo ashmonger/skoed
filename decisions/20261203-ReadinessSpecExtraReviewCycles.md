@@ -6,11 +6,14 @@ The execution model in AGENTS.md caps a run at 3 cycles. The technical
 spec TS-DnsStartupReadiness (`specs/technical/dns-startup-readiness.md`)
 went through these gate reviews:
 
-* Cycle 1 (draft e8727fb): FAIL. `Cluster.CaughtUp` is true before a
-  node holds the cluster's state, and a restarted node answered from
-  its last snapshot instead of the state it had when it stopped.
-* Cycle 2 (38166d9): FAIL. The TCP reader refused runts, which would
-  end a starting node, and the start mode came from `hasRaft`, which a
+* Cycle 1 (draft e8727fb): FAIL. BLOCKER: `Cluster.CaughtUp` is true
+  on a fresh joiner at its first heartbeat (R3). Six MAJORs: early
+  ready after catch-up batches and on a new leader, the assumption of
+  a snapshot after 20 s, `RestoreCommittedLogs` unworkable on
+  raft-boltdb v2.4.2, a joining node that resolves names through
+  itself and so cannot join, and no response before `Boot`.
+* Cycle 2 (38166d9): FAIL. The TCP refusal reader panicked on a runt
+  message, which would end a starting node, and the start mode came from `hasRaft`, which a
   joining node killed early already has.
 * Cycle 3 (76108fa): FAIL. A new node that never joined could start
   `established`, a node joined from the web UI stayed `joining`, and

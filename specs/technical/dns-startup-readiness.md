@@ -166,7 +166,9 @@ of the functional spec, "Changing what a running node answers while it
 refreshes a list"). A node that joins through the web UI resets its Raft
 state in the same process (`Cluster.ResetRaftForJoin`); it stays `ready`
 and keeps answering with its standalone state until the leader's state
-arrives, as today (non-goal).
+arrives, as today (non-goal). A node still `starting` when it is reset
+becomes `ready` on R1, R2 and R4 alone, since it answers from its
+standalone state like a ready one (§ 2.4, "R3 by start mode").
 
 ### 2.2 Conditions
 
@@ -200,7 +202,8 @@ starts an `onApply` that rebuilds the engine for seconds; R3 then reads
   through `onApply`, and (a, T] holds no command, so the engine and the
   handler in use reflect every command up to T, whatever the FSM does
   after `a` was read;
-* when R3 holds through the 20-second bound, or at once (bootstrap),
+* when R3 holds through the 20-second bound, or at once (bootstrap, or
+  the reset flag of § 2.4),
   there is no T, and R2 is `SubscribersCurrent()` (§ 2.5): no apply was
   in progress when `notified` was read.
 
@@ -514,6 +517,18 @@ until one call succeeds, keeps the result as T, and does not ask again.
 | bootstrap (`wantBootstrap`) | new single-node cluster | at once | — |
 | `established` | restart, kill, whole-cluster restart of a node that reached R3 through T once, that bootstrapped its cluster, that was reset for a join from the web UI, or that ran a previous version and has log entries or a snapshot | T is known and `AppliedThrough(T)`, or 20 s have passed since the process started | 20 s |
 | `joining` | new node, wiped node that rejoins, and a joining node restarted before it reached R3 through T | T is known and `AppliedThrough(T)` | none (OQ-4) |
+| any mode, after `ResetRaftForJoin` in this process | a node still `starting` that is joined from the web UI | at once | — |
+
+`ResetRaftForJoin` sets a flag on `Cluster` (`ResetForJoinDone()`)
+before it creates the new Raft node. R3 reads that flag before it reads
+T, and holds at once when it is set, as in bootstrap mode; no write of
+`established` is due, since the reset already set the key (§ 2.4, step
+3). Otherwise a T fetched from the node's old single-node cluster, or a
+fetch still in flight, would be compared with the new Raft node, whose
+`fsm` starts at `applied` 0: `AppliedThrough(T)` could then hold once
+the node has applied T entries of the new cluster, whatever the new
+cluster's state. R1, R2 (on the new `fsm`, through
+`SubscribersCurrent()`) and R4 still apply.
 
 **A joining node restarted before it has joined.** `runDaemon` starts
 `joinExistingCluster` only when `hasRaft` is false (main.go:181), so a
@@ -891,6 +906,9 @@ Before `Boot` they are not bound (§ 9).
 * `Cluster.StartMode()` and `Cluster.MarkEstablished()`: the
   `skoed_start_mode` key of the stable store (§ 2.4).
   `raftOptions.ResetForJoin`, set by `ResetRaftForJoin` only.
+  `Cluster.ResetForJoinDone() bool`: an atomic flag that
+  `ResetRaftForJoin` sets before it creates the new Raft node, read by
+  R3 (§ 2.4).
 * `Cluster.ReadIndex`, `Cluster.FetchReadIndex`,
   `Cluster.AppliedThrough`, `Cluster.NotifiedThrough`,
   `Cluster.SubscribersCurrent`, `Cluster.OnApplyDone(fn func())` (sets
@@ -934,7 +952,9 @@ evaluates R4 on it. On success, when R3 held through T, it first
 sends to `markDue` without waiting (a full channel means the write is
 already due), then calls `gate.SetReady()` and logs (§ 5.1). Sending
 before `SetReady` means that once `run` sees the gate ready, the
-request is already in the channel. `check` never blocks and never
+request is already in the channel. Once the gate is open, `check`
+returns at once and does not send to `markDue` again. When R3 held
+through the reset flag, nothing is sent. `check` never blocks and never
 writes to disk: it is called from the FSM goroutine. It is called:
 
 * after `notified.Store`, through `Cluster.OnApplyDone` (§ 2.5);
@@ -1176,8 +1196,8 @@ not reached, the log entries between `fsm.applied` and T.
   answers from its store: the standalone state when the join failed,
   or the leader's restored snapshot with the entries applied after it.
   When the join succeeded but the node restarts before the snapshot
-  arrives, it answers after 20 s from its standalone state, as an
-  `established` node with no leader.
+  arrives and no leader is reachable within 20 s, it answers from its
+  standalone state, as an `established` node with no leader.
 * **A bootstrap node stopped before `BootstrapCluster`**, and **a node
   killed between the creation of its stable store and the write of the
   key**: accepted windows, described in § 2.4.
@@ -1326,6 +1346,11 @@ Unit tests in `internal/cluster`, with `raft.NewInmemTransport`:
   started again on the same data directory with no reachable leader;
   it starts `established`, opens the gate at most 20 s after the start,
   and its engine holds the blocklist of the standalone store;
+* web UI join while starting: an `established` node still `starting`,
+  with T already fetched from its single-node cluster, is reset with
+  `ResetRaftForJoin`; R3 holds at once through the reset flag, the gate
+  opens once R4 holds (and R1 and R2 on the new `fsm`), and
+  `markEstablished` is not called;
 * order of evaluation: with a stubbed `fsm`, the test raises `applied`
   from c-1 to c (c the last command at or below T) between the moment
   R2 would read `notified` and the moment R3 reads `applied`, with an
