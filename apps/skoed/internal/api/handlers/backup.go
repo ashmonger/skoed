@@ -194,7 +194,7 @@ func (h *BackupHandlers) TriggerBackup(w http.ResponseWriter, r *http.Request) {
 // DiffBackups handles POST /api/v1/config/diff.
 // Accepts multipart form with "archive_a" and "archive_b" file fields.
 func (h *BackupHandlers) DiffBackups(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(64 << 20); err != nil {
+	if err := r.ParseMultipartForm(MaxWriteBody); err != nil {
 		writeError(w, http.StatusBadRequest, "failed to parse multipart form: "+err.Error())
 		return
 	}

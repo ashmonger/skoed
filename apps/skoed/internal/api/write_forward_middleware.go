@@ -2,10 +2,13 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
+
+	"github.com/skoed/skoed/internal/api/handlers"
 )
 
 // WriteForwardMiddleware returns an HTTP middleware that:
@@ -28,11 +31,19 @@ func WriteForwardMiddleware(cluster WriteForwarder) func(http.Handler) http.Hand
 				return
 			}
 
-			// Follower receiving a mutating request: read body once, then forward.
+			// Follower receiving a mutating request: read body once, then
+			// forward. The body is held in memory, so it is bounded at the
+			// largest body limit of the write handlers.
 			var body []byte
 			if r.Body != nil {
 				var err error
-				body, err = io.ReadAll(r.Body)
+				body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, handlers.MaxWriteBody))
+				var tooLarge *http.MaxBytesError
+				if errors.As(err, &tooLarge) {
+					writeForwardJSONError(w, http.StatusRequestEntityTooLarge,
+						fmt.Sprintf("request body larger than %d bytes", tooLarge.Limit))
+					return
+				}
 				if err != nil {
 					writeForwardError(w, fmt.Sprintf("failed to read request body: %s", err.Error()))
 					return
@@ -79,8 +90,13 @@ func isMutating(method string) bool {
 // writeForwardError emits a 503 with a JSON error body when the forward
 // attempt itself fails (network error, body read failure, etc.).
 func writeForwardError(w http.ResponseWriter, msg string) {
+	writeForwardJSONError(w, http.StatusServiceUnavailable, msg)
+}
+
+// writeForwardJSONError emits status with a JSON error body.
+func writeForwardJSONError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusServiceUnavailable)
+	w.WriteHeader(status)
 	body, _ := json.Marshal(map[string]string{"error": msg})
 	_, _ = w.Write(body)
 }

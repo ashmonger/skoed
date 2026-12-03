@@ -164,6 +164,13 @@ func urlParam(r *http.Request, key string) string {
 // list operations while rejecting abuse.
 const maxJSONBody = 4 << 20
 
+// MaxWriteBody is the largest body limit of the write handlers: the
+// multipart memory threshold of `DiffBackups`, which reads two archives.
+// A follower uses it to bound the body it forwards to the leader
+// (`api.WriteForwardMiddleware`), so a body any handler can take is still
+// forwarded.
+const MaxWriteBody = 64 << 20
+
 // decodeJSON decodes the request body into v, bounded by maxJSONBody. Returns
 // false and writes a 400 response if decoding fails (including "body too large").
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
