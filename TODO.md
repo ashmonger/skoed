@@ -623,8 +623,18 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
   `demos/dns-overload-protection/DEMO_NOTE.md` — 2026-12-02
 - [x] DNS overload protection — v0.6.0 release notes and the "DNS
   capacity" section of `docs/src/configuration/dns.md` — 2026-12-02
-- [ ] Release v0.6.0 — UoR validation of the demo note, merge of
-  `skoed-release-060` to master, tag
+- [x] DNS overload protection — demo note validated by the UoR —
+  2026-12-03
+- [ ] Release v0.6.0 — merge of `skoed-release-060` to master, tag
+- [ ] API — `LeaderForward` (`apps/skoed/internal/api/middleware/forward.go:76`)
+  reads the whole request body with no size limit on a follower, on
+  routes outside the auth group (`/api/v1/auth/setup`,
+  `/api/v1/cluster/join`, `/api/v1/cluster/mtls-bootstrap`): an
+  unauthenticated client can make a follower buffer gigabytes, bounded
+  only by the 30 s `ReadTimeout` (found in the review of
+  `fix/audit-body-limit`, 2026-12-03)
+- [ ] API — `PutBlockPageTemplate` cuts a template over 1 MiB silently
+  (`io.LimitReader`, `handlers/blockpage.go:135`) instead of refusing it
 - [ ] Stats — each flush within an hour (every 60 s) overwrites the stored
   hourly aggregate: `CmdStatsCommitHour` does a `Put` on (node,
   hourStart), so the stored hour holds only the last flush window's
