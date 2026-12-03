@@ -164,3 +164,6 @@ None.
 
 - **Q**: DNS startup readiness — OQ-5 A leaves three points (TS § 12): R-1 peer addresses given as host names still use the system resolver; R-2 the upstreams are a fallback after the system resolver, not a replacement; R-3 in recursive mode the leader's host name goes to the public default resolvers. Options: as in the spec / also cover peers (R-1) / no public resolvers (R-3).
   **A**: As in the spec. — UoR, 2026-12-03
+
+- **Q**: DNS startup readiness — are the 7 acceptance tests (tests/acceptance/dns_startup_readiness_test.go) validated, with their checks beyond the scenario text: rules added after the follower's Raft snapshot in the restart and kill tests; no response allowed before the "dns: starting" line; rejoin's 30 s counted from "enrolled into cluster via"; "queries at that time" = within 500 ms of the status read, all REFUSED, 5 s to "ready" from the first NXDOMAIN; the follower blocks safe.tracker before the allowlist entry; "no internet" = the list server answers 503 with the fake upstream reachable; any non-NXDOMAIN after the first NXDOMAIN fails, including a lost query?
+  **A**: Validated. — UoR, 2026-12-03

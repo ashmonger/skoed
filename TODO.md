@@ -625,10 +625,13 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
 - [x] DNS startup readiness: technical spec TS-DnsStartupReadiness
   validated by the UoR with its 14 decisions (OQ-5 A, the others as
   recommended) — 2026-12-03 (branch `feature/dns-startup-readiness-3`)
-- [ ] DNS startup readiness: acceptance tests (TS § 11), then UoR
-  validation; then the implementation in slices, the consistent bbolt
-  copy in a snapshot first (OQ-12); remaining points R-1 to R-3 of
-  TS § 12 confirmed as written by the UoR — 2026-12-03
+- [x] DNS startup readiness: acceptance tests
+  (`tests/acceptance/dns_startup_readiness_test.go`, 7 FSIDs, failing on
+  the current code) validated by the UoR with their 7 checks beyond the
+  scenarios — 2026-12-03; remaining points R-1 to R-3 of TS § 12
+  confirmed as written — 2026-12-03
+- [ ] DNS startup readiness: implementation in slices, the consistent
+  bbolt copy in a snapshot first (OQ-12)
 - [ ] Rolling upgrade — wait up to 60 s for an upgraded node to report
   `dns_state: "ready"` before upgrading the next one (TS-DnsStartupReadiness
   OQ-9 B); needs its own scenario in `rolling-upgrade.feature`
