@@ -396,6 +396,7 @@ func runDaemon(cfgPath string) {
 	dnsDeps.initCache(snap)
 
 	app = api.NewApp(c, authStore, queryLog, dnsDeps.Rebuild)
+	app.SetConfigPreparer(prepareDNSConfig(node))
 	app.SetBlocklistContent(blCache) // M50: before DNS starts serving
 	app.SetBuildInfo(version, commit)
 	app.SetDNSCache(dnsDeps.Cache())

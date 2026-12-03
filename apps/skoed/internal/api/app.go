@@ -93,6 +93,9 @@ type App struct {
 	// onApply Subscribe callback. cfgMu guards both.
 	cfgMu     sync.RWMutex
 	cfg       *config.Config
+	// prepareCfg fills the defaults and the node-local settings of a
+	// configuration before it is stored in cfg. Guarded by cfgMu.
+	prepareCfg func(*config.Config) *config.Config
 	filterEng *filter.Engine
 
 	// M50 (TS-BlocklistContentDistribution §7): this node's copy of URL
@@ -568,6 +571,18 @@ func NewApp(
 	return a
 }
 
+// SetConfigPreparer sets the function that fills the defaults and the
+// node-local settings of each configuration before it is stored as the
+// current one, and applies it to the current one. `GetCfg` then returns
+// the node's own listen settings and the default capacities (query log,
+// cache) the API handlers rely on.
+func (a *App) SetConfigPreparer(prepare func(*config.Config) *config.Config) {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	a.prepareCfg = prepare
+	a.cfg = prepare(a.cfg)
+}
+
 // SetBuildInfo stores the linker-injected version and commit hash so they
 // can be surfaced via the cluster/health endpoint.
 func (a *App) SetBuildInfo(version, commit string) {
@@ -590,6 +605,9 @@ func (a *App) onApply() {
 		return
 	}
 	a.cfgMu.Lock()
+	if a.prepareCfg != nil {
+		snap = a.prepareCfg(snap)
+	}
 	a.cfg = snap
 	a.cfgMu.Unlock()
 
