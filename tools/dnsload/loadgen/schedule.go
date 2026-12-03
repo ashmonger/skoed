@@ -80,8 +80,12 @@ func validatePhase(p Phase) error {
 // Schedule gives the send time of every query of a run. Query k of a
 // phase is sent k / rate after the phase starts, so queries are evenly
 // spaced and the run sends floor(rate × duration) queries per phase.
+// With jitter, query k is sent at a random time within its slot
+// [k / rate, (k + 1) / rate) instead.
 type Schedule struct {
 	phases []Phase
+	jitter bool
+	seed   uint64
 	starts []time.Duration // start of each phase
 	firsts []int64         // number of the first query of each phase
 	counts []int64         // number of queries of each phase
@@ -100,6 +104,15 @@ func NewSchedule(phases []Phase) *Schedule {
 		s.total += count
 		s.end += p.Duration
 	}
+	return s
+}
+
+// NewJitteredSchedule is NewSchedule with each query sent at a random
+// time within its slot. The time of query n depends only on seed and n,
+// so the same seed gives the same send times.
+func NewJitteredSchedule(phases []Phase, seed uint64) *Schedule {
+	s := NewSchedule(phases)
+	s.jitter, s.seed = true, seed
 	return s
 }
 
@@ -128,7 +141,30 @@ func (s *Schedule) At(n int64) time.Duration {
 		i--
 	}
 	k := n - s.firsts[i]
-	return s.starts[i] + time.Duration(math.Ceil(float64(k)*1e9/s.phases[i].Rate))
+	at := s.starts[i] + s.slotStart(i, k)
+	if s.jitter {
+		// The slots of a phase end at or before the phase ends, so the
+		// send times stay in order.
+		if width := s.slotStart(i, k+1) - s.slotStart(i, k); width > 0 {
+			at += time.Duration(splitmix64(s.seed^uint64(n)) % uint64(width))
+		}
+	}
+	return at
+}
+
+// slotStart is the start of the slot of query k of phase i, from the
+// start of the phase.
+func (s *Schedule) slotStart(i int, k int64) time.Duration {
+	return time.Duration(math.Ceil(float64(k) * 1e9 / s.phases[i].Rate))
+}
+
+// splitmix64 is the output function of the SplitMix64 generator: it
+// maps x to a well-mixed 64-bit value.
+func splitmix64(x uint64) uint64 {
+	x += 0x9e3779b97f4a7c15
+	x = (x ^ x>>30) * 0xbf58476d1ce4e5b9
+	x = (x ^ x>>27) * 0x94d049bb133111eb
+	return x ^ x>>31
 }
 
 // Due is the number of queries whose send time is at or before t.

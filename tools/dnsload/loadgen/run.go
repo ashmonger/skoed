@@ -27,6 +27,13 @@ type Config struct {
 	// with the addresses of the A records of each response. It costs
 	// memory and a full parse of every response: use it at test rates.
 	Records bool
+	// Jitter sends each query at a random time within its slot
+	// [k / rate, (k + 1) / rate) instead of at its start, so that two
+	// runs at once do not send on fixed grids whose phase decides which
+	// of their queries arrive first. JitterSeed picks the times; the same
+	// seed gives the same send times.
+	Jitter     bool
+	JitterSeed uint64
 }
 
 // QueryRecord is what happened to one query.
@@ -100,6 +107,9 @@ func Run(ctx context.Context, cfg Config, onSecond func(Second)) (*Result, error
 		return nil, err
 	}
 	sched := NewSchedule(cfg.Phases)
+	if cfg.Jitter {
+		sched = NewJitteredSchedule(cfg.Phases, cfg.JitterSeed)
+	}
 	if cfg.Timeout <= 0 {
 		return nil, errors.New("timeout must be positive")
 	}

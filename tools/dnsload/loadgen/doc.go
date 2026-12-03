@@ -24,6 +24,10 @@
 // round-robin between workers, each with its own UDP socket; a response
 // is matched to its query by DNS ID and question name.
 //
+// With Config.Jitter, query k is sent at a random time within its slot
+// [k/r, (k+1)/r) instead, still r per second; Config.JitterSeed picks
+// the times.
+//
 // Source gives the name of each query. Mix draws from cached,
 // never-asked and blocked names in set shares (70/20/10 in the
 // functional spec); SourceFunc wraps a function, so a test can supply

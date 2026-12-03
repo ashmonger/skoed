@@ -128,3 +128,65 @@ func TestDefaultWorkers(t *testing.T) {
 		t.Errorf("DefaultWorkers(100, 1s) = %d, want 4", got)
 	}
 }
+
+func TestJitteredScheduleStaysInSlots(t *testing.T) {
+	phases := []Phase{
+		{Rate: 100, Duration: 3 * time.Second},
+		{Rate: 333, Duration: 2 * time.Second},
+	}
+	even := NewSchedule(phases)
+	s := NewJitteredSchedule(phases, 42)
+	if s.Total() != even.Total() {
+		t.Fatalf("Total = %d, want %d", s.Total(), even.Total())
+	}
+	perSecond := make([]int, 5)
+	moved := 0
+	for n := range s.Total() {
+		at, from, to := s.At(n), even.At(n), s.Duration()
+		if n+1 < even.Total() {
+			to = even.At(n + 1)
+		}
+		if at < from || at >= to {
+			t.Fatalf("query %d at %v, outside its slot [%v, %v)", n, at, from, to)
+		}
+		if at != from {
+			moved++
+		}
+		perSecond[at/time.Second]++
+	}
+	// A slot that spans the end of a second can put its query in either.
+	for i, want := range []int{100, 100, 100, 333, 333} {
+		if perSecond[i] < want-1 || perSecond[i] > want+1 {
+			t.Errorf("second %d: %d queries, want %d ± 1", i, perSecond[i], want)
+		}
+	}
+	if moved < int(s.Total())*9/10 {
+		t.Errorf("%d of %d queries moved from the start of their slot; want at least 90 %%", moved, s.Total())
+	}
+	for tt := time.Duration(0); tt < s.Duration()+time.Second; tt += 137 * time.Microsecond {
+		due := s.Due(tt)
+		if due > 0 && s.At(due-1) > tt {
+			t.Fatalf("Due(%v) = %d but query %d is at %v", tt, due, due-1, s.At(due-1))
+		}
+		if due < s.Total() && s.At(due) <= tt {
+			t.Fatalf("Due(%v) = %d but query %d is already due at %v", tt, due, due, s.At(due))
+		}
+	}
+}
+
+func TestJitteredScheduleDependsOnSeed(t *testing.T) {
+	phases := []Phase{{Rate: 100, Duration: time.Second}}
+	a, b, c := NewJitteredSchedule(phases, 1), NewJitteredSchedule(phases, 1), NewJitteredSchedule(phases, 2)
+	same := 0
+	for n := range a.Total() {
+		if a.At(n) != b.At(n) {
+			t.Fatalf("query %d: %v and %v with the same seed", n, a.At(n), b.At(n))
+		}
+		if a.At(n) == c.At(n) {
+			same++
+		}
+	}
+	if same > 5 {
+		t.Errorf("%d of %d queries at the same time with seeds 1 and 2", same, a.Total())
+	}
+}
