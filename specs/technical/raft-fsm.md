@@ -48,7 +48,7 @@ the shape:
 | `blocklist.set_enabled` | `{ id, enabled }` | Updates `config/blocklists/<id>.enabled` |
 | `allowlist.add` | `{ domain }` | Adds entry to `config/allowlist` set |
 | `allowlist.remove` | `{ domain }` | Removes entry from `config/allowlist` set |
-| `local_dns.upsert` | `{ id, hostname, type, value, ttl }` | Writes `config/local_dns/<id>` |
+| `local_dns.upsert` | `{ entry: { id, hostname, type, value, ttl } }` | Writes `config/local_dns/<id>` |
 | `local_dns.delete` | `{ id }` | Deletes `config/local_dns/<id>` |
 | `settings.patch` | partial settings object | Merges into `config/settings` |
 | `auth.set_credentials` | `{ username, password_hash }` | Writes `config/auth` |
@@ -56,13 +56,23 @@ the shape:
 | `token.consume` | `{ token_hash }` | Deletes `cluster/tokens/<hash>` |
 | `stats.commit_hour` | `HourlyAggregate` | Writes `stats/<node_id>/<hour_unix>` |
 | `stats.prune` | `{ before }` | Deletes `stats/*/<hour_unix>` where `hour_unix < before` |
-| `config.import` | full M1 config snapshot | Replays into bbolt as a single atomic command |
+| `config.import` | full M1 config snapshot | Rewrites the blocklist, allowlist, local DNS, settings and auth buckets as a single atomic command |
 
 **Rules:**
 - Every command is idempotent at the bbolt level — applying it twice yields
   the same final state (required because Raft may replay log on restart).
 - Tokens are stored as a hash, never as plaintext. The leader returns the
   plaintext token to the caller exactly once.
+- A write that changes one record commits the command for that record,
+  so the size of a Raft entry does not grow with the number of stored
+  records. The local DNS create and update commit `local_dns.upsert`
+  with the one entry, and the delete commits `local_dns.delete`; the
+  update and the delete answer 404 when the node's config has no entry
+  with that id. Until 2026-12-03, these handlers committed the whole
+  config as `config.import`
+  (`decisions/20261203-DirectFixLocalDnsRaftEntrySize.md`). Every release
+  since v0.1.0 applies the `local_dns.*` commands, so a mixed-version
+  cluster needs no capability for them.
 - `stats.commit_hour` is the only high-frequency command — at most one per
   node per hour, so cluster-wide throughput is `(node_count / 3600) Hz` —
   negligible for Raft.
