@@ -1092,6 +1092,42 @@ paths:
         "409":
           description: This node is not the leader
 
+  /api/v1/cluster/_internal/read-index:
+    get:
+      summary: Node-to-node read of the leader's commit index after a barrier
+      description: >
+        Called by a starting node on the leader. The leader commits a Raft
+        barrier, then returns its commit index; the caller refuses DNS
+        queries until it has applied every command up to that index. Not
+        for operator use. See dns-startup-readiness.md, § 2.4.
+      operationId: getReadIndexInternal
+      x-tsid: TS-DnsStartupReadiness
+      x-fsid-links:
+        - FS-DnsStartupRefusesUntilReady
+        - FS-DnsStartupFilteredAfterKill
+        - FS-DnsStartupFilteredAfterRejoin
+        - FS-DnsStartupWholeClusterRestart
+      security:
+        - clusterSecret: []
+      responses:
+        "200":
+          description: Commit index of the leader after its barrier
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [read_index]
+                properties:
+                  read_index:
+                    type: integer
+                    format: uint64
+        "401":
+          description: Missing or wrong cluster secret
+        "409":
+          description: This node is not the leader
+        "503":
+          description: The barrier failed or did not commit within 2 s
+
   # ── Allowlist ─────────────────────────────────────────────────────────────
 
   /api/v1/allowlist:
