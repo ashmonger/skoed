@@ -33,9 +33,9 @@ type dnsListener interface {
 type dnsWiring struct {
 	// snapshot returns a fresh copy of the replicated configuration.
 	snapshot func() (*config.Config, error)
-	// prepare fills the defaults and the node-local settings of a
-	// configuration before it is used.
-	prepare func(*config.Config)
+	// prepare returns the configuration with the defaults and the
+	// node-local settings filled in.
+	prepare func(*config.Config) *config.Config
 	// build returns a DNS handler for the configuration and cache.
 	build func(*config.Config, *dnsengine.Cache) *dnsengine.Handler
 	// setCache publishes the current cache to the API.
@@ -97,7 +97,7 @@ func (w *dnsWiring) Boot(start func(*config.Config, *dnsengine.Handler) (dnsList
 	if err != nil {
 		return fmt.Errorf("snapshot for the boot dns handler: %w", err)
 	}
-	w.prepare(cfg)
+	cfg = w.prepare(cfg)
 	handler := w.build(cfg, w.syncCache(cfg))
 	enc, err := start(cfg, handler)
 	if err != nil {
@@ -126,7 +126,7 @@ func (w *dnsWiring) Rebuild(cfg *config.Config) error {
 	if !w.running {
 		return nil
 	}
-	w.prepare(cfg)
+	cfg = w.prepare(cfg)
 	handler := w.build(cfg, w.syncCache(cfg))
 	// M4: DoH and DoT must see the same fresh handler as the plain
 	// UDP/TCP server, or API changes only take effect on UDP.

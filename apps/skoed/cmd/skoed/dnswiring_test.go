@@ -8,6 +8,7 @@ import (
 	"time"
 
 	mdns "github.com/miekg/dns"
+	"github.com/skoed/skoed/internal/cluster"
 	"github.com/skoed/skoed/internal/config"
 	dnsengine "github.com/skoed/skoed/internal/dns"
 )
@@ -60,7 +61,7 @@ func newWiringRecorder() (*dnsWiring, *wiringRecorder) {
 			cfg.DNS.Cache.MaxEntries = 100
 			return cfg, nil
 		},
-		prepare: func(*config.Config) {},
+		prepare: func(cfg *config.Config) *config.Config { return cfg },
 		build: func(*config.Config, *dnsengine.Cache) *dnsengine.Handler {
 			h := &dnsengine.Handler{}
 			r.mu.Lock()
@@ -242,5 +243,54 @@ func TestDNSWiringBootError(t *testing.T) {
 	})
 	if !errors.Is(err, want) {
 		t.Fatalf("boot error = %v; want %v", err, want)
+	}
+}
+
+// TestDNSWiringRebuildLeavesConfigUnchanged runs rebuilds with the
+// configuration that `App.onApply` also stores as the current one, while
+// another goroutine reads it, as the API handlers do through `GetCfg`.
+// The rebuild must fill the defaults and the node-local settings in a
+// copy. Run with -race.
+func TestDNSWiringRebuildLeavesConfigUnchanged(t *testing.T) {
+	w, _ := newWiringRecorder()
+	node := &cluster.NodeYAML{}
+	node.Node.DNS.Listen.Port = 5353
+	node.Node.DNS.Listen.IPv4 = true
+	w.prepare = prepareDNSConfig(node)
+	if err := w.Boot(func(*config.Config, *dnsengine.Handler) (dnsListener, error) {
+		return nil, nil
+	}); err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+
+	shared := &config.Config{}
+	shared.DNS.Mode = "forwarding"
+	shared.DNS.UpstreamResolvers = []string{"9.9.9.9"}
+	shared.LocalDNS.Entries = []config.LocalDNSEntry{{Hostname: "nas.lan", Type: "A", Value: "192.168.1.10"}}
+
+	const rounds = 200
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { // FSM apply goroutine
+		defer wg.Done()
+		for i := 0; i < rounds; i++ {
+			_ = w.Rebuild(shared)
+		}
+	}()
+	go func() { // API handlers
+		defer wg.Done()
+		for i := 0; i < rounds; i++ {
+			_ = shared.DNS.Listen.Port
+			_ = shared.DNS.UpstreamResolvers[0]
+			_ = shared.LocalDNS.Entries[0].TTL
+			_ = shared.DNS.Cache.MaxEntries
+		}
+	}()
+	wg.Wait()
+
+	if shared.DNS.Listen.Port != 0 || shared.DNS.Cache.MaxEntries != 0 ||
+		shared.DNS.UpstreamResolvers[0] != "9.9.9.9" || shared.LocalDNS.Entries[0].TTL != 0 {
+		t.Fatalf("rebuild changed the applied configuration: listen port %d, cache max entries %d, upstream %q, local entry TTL %d",
+			shared.DNS.Listen.Port, shared.DNS.Cache.MaxEntries, shared.DNS.UpstreamResolvers[0], shared.LocalDNS.Entries[0].TTL)
 	}
 }

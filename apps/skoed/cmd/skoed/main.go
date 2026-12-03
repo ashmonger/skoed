@@ -375,10 +375,7 @@ func runDaemon(cfgPath string) {
 	})
 
 	dnsDeps.snapshot = c.Store().Snapshot
-	dnsDeps.prepare = func(cfg *config.Config) {
-		cfg.Defaults()
-		mergeNodeLocal(cfg, node)
-	}
+	dnsDeps.prepare = prepareDNSConfig(node)
 	dnsDeps.build = func(cfg *config.Config, cache *dnsengine.Cache) *dnsengine.Handler {
 		return buildDNSHandler(cfg, app.GetFilterEng, queryLog, dhcpMgr, cache, prom, onDeviceNew, app.GetBlockPageIP, app.GetBlockPageV6)
 	}
@@ -960,6 +957,17 @@ func mtlsBootstrapFromLeader(node *cluster.NodeYAML) error {
 	}
 	log.Printf("mTLS bundle from %s persisted under %s", node.Bootstrap.LeaderAddress, cluster.MtlsDir(node.Node.DataDir))
 	return nil
+}
+
+// prepareDNSConfig returns the function that fills the defaults and the
+// node-local settings of a configuration before the DNS handler is built
+// from it.
+func prepareDNSConfig(node *cluster.NodeYAML) func(*config.Config) *config.Config {
+	return func(cfg *config.Config) *config.Config {
+		cfg.Defaults()
+		mergeNodeLocal(cfg, node)
+		return cfg
+	}
 }
 
 // mergeNodeLocal overlays the node-local DNS listen settings onto a
