@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -17,6 +18,14 @@ type fsm struct {
 	// onApply is invoked after every successful state-machine apply. Used by
 	// the orchestrator to trigger filter rebuilds, shadow-YAML flushes, etc.
 	onApply func()
+
+	// applied is the index of the last command applied to the store, or
+	// of the snapshot restored after it. raft.AppliedIndex counts the
+	// entries sent to the FSM goroutine, not those it has applied.
+	applied atomic.Uint64
+	// snaps is the snapshot store of the current Raft node, read by
+	// Restore to set applied.
+	snaps atomic.Pointer[raft.FileSnapshotStore]
 }
 
 // newFSM wires a Store into the raft.FSM interface.
@@ -28,7 +37,9 @@ func newFSM(s *Store, onApply func()) *fsm {
 // way to ferry an error back to the caller of raft.Apply(...); we just propagate
 // the underlying error.
 func (f *fsm) Apply(log *raft.Log) any {
-	if err := f.store.Apply(log.Data); err != nil {
+	err := f.store.Apply(log.Data)
+	f.applied.Store(log.Index)
+	if err != nil {
 		return err
 	}
 	if f.onApply != nil {
@@ -67,6 +78,15 @@ func (f *fsm) Restore(snap io.ReadCloser) error {
 
 	if err := f.swapDB(tmp, path); err != nil {
 		return err
+	}
+	// hashicorp/raft normally restores the newest snapshot, at start and
+	// when the leader installs one. At start, it falls back to an older
+	// snapshot when the newest cannot be restored; applied is then too
+	// high (decisions/20261202-DirectFixBlocklistFormatAndDelete.md).
+	if snaps := f.snaps.Load(); snaps != nil {
+		if metas, err := snaps.List(); err == nil && len(metas) > 0 {
+			f.applied.Store(metas[0].Index)
+		}
 	}
 	// M50: the subscribers (filter engine, shadow YAML, blocklist sync)
 	// must see the restored state, as after any apply. Called after the

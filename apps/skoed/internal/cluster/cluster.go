@@ -393,6 +393,12 @@ func (c *Cluster) NodeID() string { return c.node.Node.ID }
 // CommitIndex returns the latest log index applied by this node's FSM.
 func (c *Cluster) CommitIndex() uint64 { return c.raft.CommitIndex() }
 
+// CaughtUp reports whether this node is the leader or has heard from one
+// since it started, knows its whole log to be committed, and has applied
+// it. Until then, a restarted node holds the state of its last Raft
+// snapshot, which can still have entries that were deleted since.
+func (c *Cluster) CaughtUp() bool { return c.currentRaft().CaughtUp() }
+
 // LeaderAPIAddress returns the base URL peers use to reach the current
 // leader, or "" if no leader is yet known. Looks up the leader's NodeID from
 // Raft and resolves its address from the replicated members bucket (see

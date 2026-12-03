@@ -116,6 +116,11 @@ func newRaftNode(opts raftOptions, f *fsm) (*raftNode, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open snapshot store: %w", err)
 	}
+	// The log of this Raft node starts over (a reset for a join wipes it):
+	// nothing is applied until NewRaft restores a snapshot or the log is
+	// applied.
+	f.snaps.Store(snaps)
+	f.applied.Store(0)
 
 	advertise := opts.AdvertiseAddr
 	if advertise == "" {
@@ -296,6 +301,39 @@ func (n *raftNode) CurrentTerm() uint64 {
 // (rather than LastIndex) ensures the dedup logic in BackupScheduler only fires
 // on actual config mutations, not on Raft heartbeat/no-op log entries.
 func (n *raftNode) CommitIndex() uint64 { return n.r.AppliedIndex() }
+
+// CaughtUp reports whether this node is the leader or has heard from a
+// leader since it started, knows every entry of its own log to be
+// committed, and its FSM has applied every command up to that point.
+// hashicorp/raft restores the last snapshot at start and applies the log
+// only once it learns the commit index.
+func (n *raftNode) CaughtUp() bool {
+	commit, last := n.r.CommitIndex(), n.r.LastIndex()
+	// A node with an empty log (a node joining for the first time) has
+	// received nothing from a leader yet. A restarted node learns that its
+	// entries are committed only once its commit index reaches its last
+	// entry: on a follower, a heartbeat sets LastContact but carries no
+	// commit index; on a just-elected leader, the commit index stays 0
+	// until the no-op entry of its own term is committed.
+	if last == 0 || commit < last {
+		return false
+	}
+	if n.r.State() != raft.Leader && n.r.LastContact().IsZero() {
+		return false
+	}
+	if n.r.AppliedIndex() < commit {
+		return false
+	}
+	// AppliedIndex counts the entries sent to the FSM goroutine. The FSM
+	// sees only commands, so look for a command it has not applied yet.
+	for i := commit; i > n.fsm.applied.Load(); i-- {
+		var l raft.Log
+		if err := n.logStore.GetLog(i, &l); err != nil || l.Type == raft.LogCommand {
+			return false
+		}
+	}
+	return true
+}
 
 // Configuration returns the current Raft configuration (the cluster's voter list).
 func (n *raftNode) Configuration() raft.Configuration {

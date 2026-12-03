@@ -136,7 +136,14 @@ func (w *Worker) loop(ctx context.Context) {
 // pass prunes copies of deleted lists, seeds copies of legacy lists that
 // have none, and, on a follower, copies every enabled URL list whose
 // replicated version differs from this node's copy.
+//
+// It does nothing until the node has caught up with the leader: a
+// restarted node holds the state of its last Raft snapshot, which can
+// still have a list deleted since, and would ask the leader for it.
 func (w *Worker) pass(ctx context.Context) {
+	if !w.c.CaughtUp() {
+		return
+	}
 	snap, err := w.c.Store().Snapshot()
 	if err != nil {
 		log.Printf("blocklistsync: snapshot: %v", err)
