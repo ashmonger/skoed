@@ -12,13 +12,13 @@ x-fsid-links:
 
 # TS-DnsStartupReadiness — refusing DNS queries until a node has loaded its lists
 
-Status: draft, awaiting UoR validation (revision 5, after the review of
-the fourth draft).
+Status: validated by the UoR on 2026-12-03 (revision 5, with the
+decisions of § 12).
 
 Functional spec: `specs/functional/dns-startup-readiness.feature`
-(validated 2026-12-03). Target release: to be set by the UoR. Open
-design choices: § 12. Where an open question has a recommended option,
-the sections below describe that option and name the question.
+(validated 2026-12-03). Target release: to be set by the UoR. Design
+choices: § 12, each decided by the UoR on 2026-12-03. The sections below
+describe the decided option and name the question.
 
 Prerequisites. This spec is written against the code as it will be
 once two branches under review are merged, in this order:
@@ -230,7 +230,7 @@ answered NOERROR, which FS-DnsStartupWholeClusterRestart forbids, and
 can lack "extra", which FS-DnsStartupMissingListDoesNotBlockForever
 expects in the configuration.
 
-With the recommended option of OQ-1, skoed keeps its bbolt file at
+With the decided option of OQ-1 (B), skoed keeps its bbolt file at
 start and records in it which entry it reflects:
 
 * **Applied index in the store.** `Store.Apply(raw []byte, index,
@@ -851,7 +851,7 @@ passed to `ServerHolder` (stored like the `Admission`, and passed to
 
 ### 4.2 Plain listeners bound before the start (OQ-3)
 
-With the recommended option of OQ-3, `main` binds the plain UDP/TCP
+With the decided option of OQ-3 (B), `main` binds the plain UDP/TCP
 listeners right after reading the node configuration, before
 `cluster.New`:
 
@@ -1034,7 +1034,7 @@ they are: their readiness is a non-goal of the functional spec.
 
 FS-DnsStartupMissingListDoesNotBlockForever requires the blocklists
 listed by the follower to show "extra" as not loaded. With the
-recommended option of OQ-7, no API change: `GET /api/v1/blocklists` on
+decided option of OQ-7 (A), no API change: `GET /api/v1/blocklists` on
 that follower already returns `content_status: "missing"` and an empty
 `local_content_sha256` for a URL list with a content version that the
 node holds no copy of (`toBlocklistResponse`,
@@ -1045,9 +1045,9 @@ agree except during that rebuild.
 
 ### 5.4 Web UI (OQ-8)
 
-With the recommended option, the Cluster page and the cluster table of
-the Dashboard (`web/src/views/Cluster.vue`, `Dashboard.vue`) show a
-"starting" badge next to the sync state of a node whose `dns_state` is
+With the decided option of OQ-8 (B), the Cluster page and the cluster
+table of the Dashboard (`web/src/views/Cluster.vue`, `Dashboard.vue`)
+show a "starting" badge next to the sync state of a node whose `dns_state` is
 `starting`, and nothing for `ready` or an absent value.
 `web/src/api/types.ts` gets `dns_state?: 'starting' | 'ready'`.
 
@@ -1068,7 +1068,7 @@ Made in `specs/technical/management-api.openapi.yaml` with this draft:
 `GET /api/v1/cluster/self` is not in the OpenAPI file; its response gets
 the same `dns_state` field.
 
-No change to the blocklist schema with the recommended option of OQ-7.
+No change to the blocklist schema with the decided option of OQ-7 (A).
 With option B of OQ-7, `Blocklist` gets a read-only boolean `loaded`.
 
 ## 7. Interactions
@@ -1131,16 +1131,85 @@ A host whose `/etc/resolv.conf` lists only its own skoed gets REFUSED
 while skoed starts (and no answer before the listeners are bound).
 Raft and the peer API use the addresses of the members bucket and of
 the node's config, so a running cluster does not depend on it. A
-joining node does: `mtlsBootstrapFromLeader` and `joinExistingCluster`
-dial `node.Bootstrap.LeaderAddress` (main.go:954, 1017), which is the
-leader's `api_address` (`LeaderMainAPIAddress`,
-`internal/api/handlers/cluster.go:190`). When it is a host name, the lookup fails while the node
-refuses, the node refuses until it has joined, and
+joining node does: it dials the leader address of its join payload,
+which is the leader's `api_address` (`LeaderMainAPIAddress`,
+`internal/api/handlers/cluster.go:190`). When that address holds a host
+name, the lookup fails while the node refuses, and
 `joinExistingCluster` gives up after 30 s and ends the process with
-`log.Fatalf` (main.go:1018, 180-186): the service manager restarts it
-and the same happens again. Today the join succeeds once `Boot` has
-started the server, which forwards the lookup upstream. OQ-5 decides
-how this is handled.
+`log.Fatalf` (main.go:1027-1057, 181-187); the service manager restarts
+it and the same happens again. Today the join succeeds once `Boot` has
+started the server, which forwards the lookup upstream.
+
+With OQ-5 A (decided), the requests of the join resolve the leader's
+host name through skoed's upstream resolvers when the system resolver
+fails.
+
+**Where.** Every request a joining node sends to the leader address of
+its join payload goes through one HTTP client built by
+`cluster.JoinHTTPClient(timeout, upstreams)`:
+
+* `cluster.FetchMTLSBundle` (e59b69b mtls_bundle.go:52-92, 5-second
+  request timeout, mtls_bundle.go:42), called by
+  `mtlsBootstrapFromLeader` before `cluster.New` (main.go:162,
+  951-961) and by the web UI join (`NodeJoinCluster`,
+  `internal/api/handlers/cluster.go:284`);
+* the join request of `joinExistingCluster` (main.go:1027-1036, 5-second
+  timeout);
+* the join request of the web UI join (`http.Post`,
+  `internal/api/handlers/cluster.go:315`), which today has no timeout
+  and gets 5 seconds, as the other two.
+
+No other request of the join dials a host name from the join payload.
+
+**Lookup.** The client's `DialContext` splits the address into host
+and port. An IP literal is dialed as it is, with no lookup. A host name
+is looked up first with the system resolver (`net.DefaultResolver`,
+2-second timeout); when that fails or returns no address, it is looked
+up through the upstreams, in order, with a `net.Resolver` whose `Dial`
+connects to the upstream (`PreferGo: true`, 2 seconds per upstream).
+The first answer with addresses wins, and the dial tries its addresses
+in order. The whole sequence is bounded by the context of the request
+(5 seconds); the retry loops of the three callers stay as they are.
+Trying the system resolver first keeps names that only it knows
+(`/etc/hosts`, a LAN DNS server other than skoed) working as today.
+
+**Which upstreams.** The plain entries (`host:port` with an IP
+literal host) of `dns.upstream_resolvers` in the configuration the
+node has at that moment, else the forwarding defaults of
+`config.Defaults` (config.go:489-490: 9.9.9.9, 149.112.112.112,
+193.110.81.0, 185.253.5.0, port 53):
+
+* web UI join: the replicated configuration of the standalone node
+  (`App.GetCfg`);
+* join from the configuration file: the `dns.upstream_resolvers` of
+  the cluster section of `config.yaml` (`m1Snapshot`, main.go:130),
+  when it sets any; a new node has no replicated configuration yet.
+
+`tls://` and `https://` entries, and entries given as host names, are
+skipped: they would need a lookup or a TLS client of their own.
+
+**TLS.** Only the dial address changes. The URL keeps the host name,
+so `http.Transport` still sends it as SNI and verifies the leader's
+certificate against it, as today.
+
+**Logs.** When the upstreams answer, one line:
+
+```
+cluster join: resolved leader.example.com through upstream 9.9.9.9:53 (system resolver: lookup leader.example.com: server misbehaving)
+```
+
+When both fail, the dial error returned to the caller (and logged by
+it, as today) is:
+
+```
+cluster join: cannot resolve leader host name "leader.example.com": system resolver: <error>; upstreams [9.9.9.9:53 ...]: <error>; give the leader address as an IP address or configure another nameserver
+```
+
+**Limits.** A name known only to the cluster's own local DNS entries,
+or to a private zone that the upstreams do not serve, is still not
+resolved; the log line says what to do. The Raft and peer API
+addresses of the members bucket are not covered (remaining point R-1,
+§ 12).
 
 ## 8. Cost on the query path
 
@@ -1359,7 +1428,19 @@ Unit tests in `internal/cluster`, with `raft.NewInmemTransport`:
 * `ReadIndex` returns an error after 2 s when the FSM goroutine is busy
   (a blocking `onApply`), and the tracker evaluates the 20-second bound
   during that wait;
-* the byte comparison of § 3.4 (in `internal/dns`).
+* the byte comparison of § 3.4 (in `internal/dns`);
+* the join client of § 7.3 (in `internal/cluster`), with the system
+  resolver and the upstream lookup injected as fakes and an
+  `httptest` TLS server whose certificate is for `leader.test`: an IP
+  literal is dialed with no lookup; a name the system resolver answers
+  is not sent to the upstreams; when the system resolver fails, the
+  fake upstream's address is dialed, the request carries
+  `Host: leader.test`, and the TLS handshake verifies `leader.test`
+  (a certificate for another name fails); the upstreams are tried in
+  order, and `tls://`, `https://` and host-name entries are skipped;
+  with no plain entry, the list is the defaults of `config.Defaults`;
+  when both fail, the error names the host, both errors and the hint,
+  within the 5-second timeout.
 
 **Existing tests to update** (test phase of this feature). With this
 feature the first answer after a start is REFUSED, and REFUSED is
@@ -1389,12 +1470,12 @@ neither NXDOMAIN nor a resolution:
   FS-DnsStartupStateVisible take about 70 s each; with `t.Parallel()`
   as the other cluster tests, the job grows by about 2 minutes.
 * Bench (Proxmox LXC host of demos/perf-5node-lxc, as in T8): with the
-  recommended option of OQ-10, FS-DnsStartupFilteredAfterRejoin is run
+  decided option of OQ-10 (A), FS-DnsStartupFilteredAfterRejoin is run
   there with 2 CPU cores and 2 GB per node and 2.8M domains, and kept
   as the demo evidence; CI runs it with 100,000 domains and no CPU or
   memory limit.
 
-## 12. Open questions (for the UoR)
+## 12. Open questions, decided by the UoR on 2026-12-03
 
 **OQ-1 — Which local state does a restarted node start from?**
 At start, hashicorp/raft restores the newest snapshot, which replaces
@@ -1429,6 +1510,8 @@ returns.
 
 Recommendation: B.
 
+Decided (UoR, 2026-12-03): B.
+
 **OQ-2 — Which signal tells a node it has the cluster's state (R3)?**
 * A. A read index from the leader: the leader commits a barrier and
   returns its commit index over the peer API; the node waits until it
@@ -1445,6 +1528,8 @@ Recommendation: B.
 
 Recommendation: A.
 
+Decided (UoR, 2026-12-03): A.
+
 **OQ-3 — When are the plain DNS listeners bound?**
 * A. At `Boot`, as today. From the process start to `Boot` (Raft start,
   engine build: seconds for 2.8M domains) the process is up and queries
@@ -1460,6 +1545,8 @@ Recommendation: A.
 
 Recommendation: B.
 
+Decided (UoR, 2026-12-03): B.
+
 **OQ-4 — What does a joining node do when it loses the leader after
 being admitted?**
 The leader has added it (`AddVoter`), and it has no T or has not
@@ -1474,6 +1561,8 @@ applied it yet.
   had applied, which can be partial as in B.
 
 Recommendation: A.
+
+Decided (UoR, 2026-12-03): A.
 
 **OQ-5 — How does a joining node reach a leader given as a host name
 when the host resolves names only through this node?** (§ 7.3)
@@ -1492,6 +1581,11 @@ when the host resolves names only through this node?** (§ 7.3)
 
 Recommendation: C.
 
+Decided (UoR, 2026-12-03): A. Specified in § 7.3: the plain entries of
+the configured `dns.upstream_resolvers`, else the defaults of
+`config.Defaults`. The points this decision leaves open are R-1 to R-3
+below.
+
 **OQ-6 — How are the queries refused while starting counted?**
 * A. A separate counter, `skoed_dns_startup_refused_total`, read from
   `Readiness.Refused()` at scrape time, as the overload counter.
@@ -1502,6 +1596,8 @@ Recommendation: C.
   TS-DnsOverloadProtection § 6.1, which excludes startup refusals.
 
 Recommendation: B.
+
+Decided (UoR, 2026-12-03): B.
 
 **OQ-7 — How do the blocklists listed by a node show a list that is
 not loaded?**
@@ -1514,12 +1610,16 @@ not loaded?**
 
 Recommendation: A.
 
+Decided (UoR, 2026-12-03): A.
+
 **OQ-8 — Does the web UI show the DNS state?**
 * A. API only.
 * B. A "starting" badge on the Cluster page and in the cluster table of
   the Dashboard (§ 5.4).
 
 Recommendation: B.
+
+Decided (UoR, 2026-12-03): B.
 
 **OQ-9 — Should the rolling upgrade wait for an upgraded node to be
 ready before upgrading the next one?**
@@ -1531,6 +1631,8 @@ ready before upgrading the next one?**
 
 Recommendation: A, with B added to `TODO.md` as a separate item.
 
+Decided (UoR, 2026-12-03): A, with B added to `TODO.md` as a separate item.
+
 **OQ-10 — Where does FS-DnsStartupFilteredAfterRejoin run with
 2.8M domains on 2 cores and 2 GB?**
 * A. Bench on the Proxmox LXC host, as T8, kept as the demo evidence;
@@ -1541,6 +1643,8 @@ Recommendation: A, with B added to `TODO.md` as a separate item.
 * C. Bench only.
 
 Recommendation: A.
+
+Decided (UoR, 2026-12-03): A.
 
 **OQ-11 — How does the CI test of FS-DnsStartupWholeClusterRestart
 cover "whether or not a leader has been elected"?**
@@ -1554,6 +1658,8 @@ cover "whether or not a leader has been elected"?**
 * C. Only the run with a leader.
 
 Recommendation: A.
+
+Decided (UoR, 2026-12-03): A.
 
 **OQ-12 — Is the bbolt copy in a snapshot made consistent in this
 feature?** (§ 9)
@@ -1574,6 +1680,8 @@ and `fsm.Restore` trusts its `applied_index` (§ 2.3).
 
 Recommendation: A, as the first slice of the implementation, since the
 skip logic of § 2.3 depends on it.
+
+Decided (UoR, 2026-12-03): A, as the first slice of the implementation.
 
 **OQ-13 — Does a joining node restarted before it was added to the
 cluster retry its join?** (§ 2.4, § 9)
@@ -1598,6 +1706,8 @@ after 20 s.
 Recommendation: A in this feature, with B added to `TODO.md` as a
 separate item.
 
+Decided (UoR, 2026-12-03): A, with B added to `TODO.md` as a separate item.
+
 **OQ-14 — Does the store record which Raft history it belongs to?**
 (§ 2.3, § 9)
 The history check compares the term of the entry at `applied_index`
@@ -1617,3 +1727,36 @@ of its own history.
   and a change to the join and bootstrap paths.
 
 Recommendation: A.
+
+Decided (UoR, 2026-12-03): A.
+
+### Remaining points after the decisions
+
+These follow from OQ-5 A and were not part of the questions. § 7.3
+describes the option marked "in the spec"; the UoR may change it
+before the implementation.
+
+**R-1 — Peer addresses given as host names.** A joining node fetches
+T from `LeaderAPIAddress()`, the leader's `peer_api_address` from the
+members bucket (§ 2.4), and `blocklistsync` copies lists from the same
+address. When that address holds a host name and the host resolves
+names only through this node, both fail while the node refuses, and a
+`joining` node never becomes ready. In the spec: not covered (§ 7.3
+covers the leader address of the join payload only), and the
+documentation says peer addresses are given as IP addresses. Other
+option: use the dialer of § 7.3 in `PeerHTTPClient` while the node is
+`starting`.
+
+**R-2 — Fallback or replacement.** The UoR's statement of the
+decision says the upstreams are used "instead of the system resolver";
+the text of option A says "when the system resolver fails". In the
+spec: the fallback, so that names known only to `/etc/hosts` or to a
+LAN DNS server other than skoed still resolve as today. Other option:
+the upstreams only.
+
+**R-3 — Public resolvers on a node in recursive mode.** With no plain
+entry in `dns.upstream_resolvers` (the default `recursive` mode has
+none), the leader's host name is sent to the public resolvers of
+`config.Defaults`. In the spec: accepted, and the log line names the
+resolver that answered. Other option: resolve the name from the root
+servers with skoed's own recursive resolver.

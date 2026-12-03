@@ -622,8 +622,20 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
   2026-11-27); needs a UoR decision
 - [x] Specs — DNS startup readiness: decisions validated 2026-11-27,
   functional spec validated by the UoR — 2026-12-03
-- [ ] DNS startup readiness: technical spec — awaiting UoR validation
-  (branch `feature/dns-startup-readiness`)
+- [x] DNS startup readiness: technical spec TS-DnsStartupReadiness
+  validated by the UoR with its 14 decisions (OQ-5 A, the others as
+  recommended) — 2026-12-03 (branch `feature/dns-startup-readiness-3`)
+- [ ] DNS startup readiness: acceptance tests (TS § 11), then UoR
+  validation; then the implementation in slices, the consistent bbolt
+  copy in a snapshot first (OQ-12); remaining points R-1 to R-3 of
+  TS § 12 to confirm before the join client of TS § 7.3
+- [ ] Rolling upgrade — wait up to 60 s for an upgraded node to report
+  `dns_state: "ready"` before upgrading the next one (TS-DnsStartupReadiness
+  OQ-9 B); needs its own scenario in `rolling-upgrade.feature`
+- [ ] Cluster join — retry the join at start while `skoed_start_mode` is
+  `joining` and a token is configured, with the leader accepting a node
+  already a member with the same ID and address, and no `log.Fatalf` on
+  a rejected join (TS-DnsStartupReadiness OQ-13 B)
 - [ ] Raft — each `local-dns` write adds 45–56 KB to the Raft log and writes
   slow down as records accumulate (132 → 11 writes/s at 12,000 records)
 - [ ] Blocklists — OISD in auto format loads 11 junk entries: `detectFormat`
