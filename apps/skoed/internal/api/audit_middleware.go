@@ -40,15 +40,21 @@ func (a *App) auditMiddleware(next http.Handler) http.Handler {
 		// Keep a copy of the first `auditBodyCapture` bytes for the target
 		// and the diff summary. The handler reads that copy followed by the
 		// rest of the original body, so it gets the whole body whatever its
-		// size and applies its own size limit.
+		// size and applies its own size limit. If reading the copy fails,
+		// the handler gets the error after the bytes read so far, instead
+		// of a body that ends early.
 		var bodyBytes []byte
 		if r.Body != nil && r.ContentLength != 0 {
-			body, _ := io.ReadAll(io.LimitReader(r.Body, auditBodyCapture))
+			body, err := io.ReadAll(io.LimitReader(r.Body, auditBodyCapture))
 			bodyBytes = body
+			rest := io.Reader(r.Body)
+			if err != nil {
+				rest = errReader{err}
+			}
 			r.Body = struct {
 				io.Reader
 				io.Closer
-			}{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
+			}{io.MultiReader(bytes.NewReader(body), rest), r.Body}
 		}
 
 		rw := &auditResponseWriter{ResponseWriter: w, status: http.StatusOK}
@@ -95,6 +101,11 @@ func (a *App) auditMiddleware(next http.Handler) http.Handler {
 		}
 	})
 }
+
+// errReader returns err on every read.
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
 // auditExempt returns true for routes that should NOT be audited:
 // read verbs, auth setup (recorded by the SetupAuth handler itself), and
