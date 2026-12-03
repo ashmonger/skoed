@@ -45,6 +45,10 @@ type loadOptions struct {
 	Start time.Time
 	// Records keeps the outcome of every query in loadRun.Queries.
 	Records bool
+	// Jitter sends each query at a random time within its slot, picked
+	// from JitterSeed (loadgen.Config.Jitter).
+	Jitter     bool
+	JitterSeed uint64
 }
 
 // loadRun is the result of runDNSLoad.
@@ -66,12 +70,14 @@ func runDNSLoad(t *testing.T, server string, phases []loadPhase, source loadgen.
 		d += p.Duration
 	}
 	res, err := loadgen.Run(context.Background(), loadgen.Config{
-		Server:  server,
-		Phases:  ps,
-		Timeout: dnsLoadTimeout,
-		Source:  source,
-		Start:   opt.Start,
-		Records: opt.Records,
+		Server:     server,
+		Phases:     ps,
+		Timeout:    dnsLoadTimeout,
+		Source:     source,
+		Start:      opt.Start,
+		Records:    opt.Records,
+		Jitter:     opt.Jitter,
+		JitterSeed: opt.JitterSeed,
 	}, nil)
 	if err != nil {
 		// t.Errorf, not t.Fatalf: runDNSLoad can run in a goroutine of

@@ -52,7 +52,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -405,13 +407,16 @@ func TestDnsOverloadFilteringKept(t *testing.T) {
 	// Both runs are aligned on start.
 	const lead = 2 * time.Second
 	const backgroundRate = 2 * overloadCapacity
-	// Both runs send on the same time grid, and admission has no
-	// per-client fairness: a tracker query sent at the same instant as a
-	// background query usually lost the token to it. Starting the tracker
-	// half a background slot later (1.25 ms at 400 queries per second)
-	// puts its queries halfway between two background queries (UoR,
-	// 2026-11-27 and 2026-11-30).
-	const halfBackgroundSlot = time.Second / (2 * backgroundRate)
+	// At C = 200 the node gains one token every 5 ms, and admission has
+	// no per-client fairness. With both runs on fixed time grids, the
+	// split of the tracker queries between NXDOMAIN and REFUSED depended
+	// only on the sub-millisecond phase between the grids and the
+	// refill: 3 to 426 REFUSED out of 1,000 over five runs. The tracker
+	// therefore sends each query at a random time within its own 10 ms
+	// slot, from a seed logged so that a failing run can be repeated
+	// with SKOED_OVERLOAD_JITTER_SEED (UoR, 2026-12-03).
+	seed := overloadJitterSeed(t)
+	t.Logf("tracker send times: seed %d", seed)
 	start := time.Now()
 	var background *loadRun
 	var wg sync.WaitGroup
@@ -422,7 +427,7 @@ func TestDnsOverloadFilteringKept(t *testing.T) {
 	})
 	tracker := runDNSLoad(t, node.DNSAddr, []loadPhase{{Rate: 100, Duration: 10 * time.Second}},
 		loadgen.SourceFunc(func(int64) (string, loadgen.Kind) { return overloadBlockedName, loadgen.KindBlocked }),
-		loadOptions{Start: start.Add(lead + halfBackgroundSlot), Records: true})
+		loadOptions{Start: start.Add(lead), Records: true, Jitter: true, JitterSeed: seed})
 	wg.Wait()
 	t.Logf("background: %s", background.all())
 	checkStillRunning(t, node)
@@ -459,6 +464,21 @@ func TestDnsOverloadFilteringKept(t *testing.T) {
 		t.Errorf("no query for %s received REFUSED, so the node was not refusing during the 10 s; the run does not test the scenario",
 			overloadBlockedName)
 	}
+}
+
+// overloadJitterSeed returns the seed of the tracker send times of
+// TestDnsOverloadFilteringKept: SKOED_OVERLOAD_JITTER_SEED when set, so
+// that a failing run can be repeated, otherwise a new one per run.
+func overloadJitterSeed(t *testing.T) uint64 {
+	t.Helper()
+	if s := os.Getenv("SKOED_OVERLOAD_JITTER_SEED"); s != "" {
+		seed, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			t.Fatalf("SKOED_OVERLOAD_JITTER_SEED=%q: %v", s, err)
+		}
+		return seed
+	}
+	return rand.Uint64()
 }
 
 // baselineRSS returns the median of 5 samples, 1 s apart, of the memory
