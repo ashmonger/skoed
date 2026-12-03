@@ -52,11 +52,13 @@ type Worker struct {
 }
 
 // New creates a worker. tick is the interval between passes (10 s in
-// production, 1 s in test mode).
+// production, 1 s in test mode). It also makes the store remove this node's
+// copy of a list as soon as the list's deletion is applied.
 func New(c *cluster.Cluster, cache *blocklistcache.Cache, tick time.Duration) *Worker {
 	if tick <= 0 {
 		tick = 10 * time.Second
 	}
+	c.Store().OnBlocklistsRemoved(cache.Remove)
 	return &Worker{
 		c:        c,
 		cache:    cache,

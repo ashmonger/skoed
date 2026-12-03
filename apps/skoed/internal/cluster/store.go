@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/skoed/skoed/internal/config"
@@ -89,6 +90,19 @@ type Store struct {
 	// nodeID is this node's identifier, used to look up per-node certs in
 	// CertRotationPayload.Nodes.
 	nodeID string
+
+	// blocklistsRemoved is called with the IDs of the blocklists an apply
+	// removed, after the apply is committed (see OnBlocklistsRemoved).
+	blocklistsRemoved atomic.Pointer[func(ids []string)]
+}
+
+// OnBlocklistsRemoved registers fn, called with the IDs of the blocklists
+// removed by an applied blocklist.delete or config.import, after the
+// transaction is committed and outside the Store lock. It runs on every
+// node, as part of the Raft apply, so each node removes its copy of a
+// deleted URL list at once. A later call replaces fn.
+func (s *Store) OnBlocklistsRemoved(fn func(ids []string)) {
+	s.blocklistsRemoved.Store(&fn)
 }
 
 // OpenStore opens (or creates) the bbolt database at path and ensures every
@@ -178,11 +192,43 @@ func (s *Store) Apply(raw []byte) error {
 	if err := json.Unmarshal(raw, &cmd); err != nil {
 		return fmt.Errorf("decode command: %w", err)
 	}
+	var removed []string
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.db.Update(func(tx *bolt.Tx) error {
-		return s.applyTx(tx, cmd)
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		if cmd.Kind != CmdBlocklistDelete && cmd.Kind != CmdConfigImport {
+			return s.applyTx(tx, cmd)
+		}
+		before := blocklistIDs(tx)
+		if err := s.applyTx(tx, cmd); err != nil {
+			return err
+		}
+		after := blocklistIDs(tx)
+		for id := range before {
+			if !after[id] {
+				removed = append(removed, id)
+			}
+		}
+		return nil
 	})
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if fn := s.blocklistsRemoved.Load(); fn != nil && len(removed) > 0 {
+		sort.Strings(removed)
+		(*fn)(removed)
+	}
+	return nil
+}
+
+// blocklistIDs returns the IDs of the stored blocklists.
+func blocklistIDs(tx *bolt.Tx) map[string]bool {
+	ids := map[string]bool{}
+	_ = tx.Bucket(bucketBlocklists).ForEach(func(k, _ []byte) error {
+		ids[string(k)] = true
+		return nil
+	})
+	return ids
 }
 
 func (s *Store) applyTx(tx *bolt.Tx, cmd Command) error {

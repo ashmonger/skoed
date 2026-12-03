@@ -359,6 +359,31 @@ func (c *Cache) Prune(keep func(id string) bool) {
 	}
 }
 
+// Remove deletes the copy of every list in ids, whenever it was written.
+// Called when the deletion of a list is applied: unlike Prune, it knows the
+// list existed and is gone, so a copy written in the last minute is not one
+// whose list is about to be committed.
+func (c *Cache) Remove(ids []string) {
+	c.mu.Lock()
+	removed := false
+	for _, id := range ids {
+		if _, ok := c.entries[id]; !ok {
+			continue
+		}
+		if err := os.Remove(c.path(id)); err != nil && !os.IsNotExist(err) {
+			log.Printf("blocklistcache: remove copy of %q: %v", id, err)
+			continue
+		}
+		delete(c.entries, id)
+		delete(c.writtenAt, id)
+		removed = true
+	}
+	c.mu.Unlock()
+	if removed {
+		c.changed()
+	}
+}
+
 // WriteLegacy stores the replicated domains of a URL list written by a
 // previous version (config.Blocklist.IsLegacyURLContent) as the copy of
 // that list (TS-BlocklistContentDistribution §6). Every node normalizes
