@@ -252,5 +252,7 @@ dns:
   cache:
     enabled: true
     max_entries: 10000
-  capacity_qps: 0          # 0 = the shipped default (37,000 qps per node)
+  capacity_qps: 0          # 0 = the shipped default (37,000 qps per node);
+                           # read only when a new cluster is bootstrapped,
+                           # then set it from the web UI or the API
 ```

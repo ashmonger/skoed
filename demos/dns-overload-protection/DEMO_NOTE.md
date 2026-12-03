@@ -102,6 +102,11 @@ All 8 FSIDs are covered at C = 200 by
   host processes may run on CPUs 4–5; the "ads" list is synthetic
   (99,999 names plus `tracker.example.com`). The node under test had
   cpuset 0-1 and GOMAXPROCS 2.
+* **Measured before the DNS bind fix.** The bench ran 9104427, where
+  the IPv4 UDP listener was a dual-stack socket on [::]; v0.6.0 has
+  its own socket on 0.0.0.0 (4b7e101). Both families share one
+  admission per node, so the capacity should not change, but it was
+  not measured again.
 * **Thin margin.** At 37,000 the confirmation runs passed the 98 %
   bound by 0.085–0.194 points, and 38,000 failed the screening at
   97.484 %. A busier host or a different mix can put a node at the

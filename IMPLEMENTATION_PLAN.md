@@ -19,7 +19,7 @@
 |-------|------|---------|-----------|-------|-------|-----------------|--------|
 | 1 | Technical spec validation | UoR validated TS-DnsOverloadProtection and chose the recommended answer to its 5 open questions (TS § 11, D-1 to D-5) | Functional spec validated | all 8 FS-DnsOverload* | TS-DnsOverloadProtection, TS-PrometheusMetrics | — | Done (2026-11-27) |
 | 2 | Acceptance tests | One test file covering the 8 FSIDs at C = 200 set through the API, with the 15- and 5-minute runs cut to 1 minute (TS § 10, D-3); UoR validates them | Step 1 | FS-DnsOverloadCapacityConfigurable, FS-DnsOverloadAnswersUpToCapacity, FS-DnsOverloadRefusesExcess, FS-DnsOverloadFilteringKept, FS-DnsOverloadMemoryBounded, FS-DnsOverloadRecoversWhenLoadDrops, FS-DnsOverloadNoRefusalBelowCapacity, FS-DnsOverloadVisibleToAdministrator | TS-DnsOverloadProtection | tests/acceptance/dns_overload_protection_test.go | Done (UoR-validated 2026-11-27) |
-| 3 | Implementation | `dns.capacity_qps` setting and validation, `Admission` token bucket in a UDP `DecorateReader`, fixed cap of 4,096 admitted queries in flight counted by a UDP-only handler (D-1), in-place REFUSED, counter and log line, `GOMEMLIMIT` from the cgroup limit or `/proc/meminfo` MemTotal, whichever is lower, "DNS capacity (queries per second)" field on the web UI DNS settings page (D-4); acceptance tests green, refactoring phase done | Step 2 | all 8 FS-DnsOverload* | TS-DnsOverloadProtection | tests/acceptance/dns_overload_protection_test.go | Planned |
+| 3 | Implementation | `dns.capacity_qps` setting and validation, `Admission` token bucket in a UDP `DecorateReader`, fixed cap of 4,096 admitted queries in flight counted by a UDP-only handler (D-1), in-place REFUSED, counter and log line, `GOMEMLIMIT` from the cgroup limit or `/proc/meminfo` MemTotal, whichever is lower, "DNS capacity (queries per second)" field on the web UI DNS settings page (D-4); acceptance tests green, refactoring phase done | Step 2 | all 8 FS-DnsOverload* | TS-DnsOverloadProtection | tests/acceptance/dns_overload_protection_test.go | Done (merged 2026-12-02, PR #6, 9104427) |
 | 4 | Load generator | Standalone Go binary `tools/dnsload` sharing its client code with the acceptance test: even-rate UDP sending, RCODE and latency recorded per query, per-second answered / REFUSED / lost counts, p99 of answers and p99.9 of all responses (dnsperf's `-O latency-histogram` does not separate answers from refusals) | Step 2 | FS-DnsOverloadAnswersUpToCapacity, FS-DnsOverloadRefusesExcess, FS-DnsOverloadMemoryBounded | TS-DnsOverloadProtection | — | Done (2026-11-27) |
 | 5 | Default capacity measurement | Binary search then 15-minute confirmation of the 2 × C scenarios on the Proxmox LXC bench (3 nodes, 2 cores / 2 GB, no swap); result and the bench's deviation from the Background recorded in TS-DnsOverloadProtection § 9.1 and set as `DefaultDNSCapacityQPS` | Steps 3, 4 | FS-DnsOverloadAnswersUpToCapacity, FS-DnsOverloadRefusesExcess, FS-DnsOverloadMemoryBounded | TS-DnsOverloadProtection | Bench run of `tools/dnsload` (TS § 9.2) | Done (2026-12-02, C = 37,000) |
 | 6 | Demo note | Bench results of the 8 scenarios at the measured default, implemented and not implemented scope, limitations; UoR validates | Step 5 | all 8 FS-DnsOverload* | TS-DnsOverloadProtection | — | Written 2026-12-02 (`demos/dns-overload-protection/DEMO_NOTE.md`), awaiting UoR validation |
@@ -30,9 +30,9 @@
 - Blockers: none
 - Validation checkpoints:
   - [x] Technical spec validated by UoR (2026-11-27)
-  - [ ] Acceptance tests validated by UoR
-  - [ ] Implementation done, acceptance tests green, CI green
-  - [ ] Refactoring validated (acceptance + full tests green after refactor)
+  - [x] Acceptance tests validated by UoR (2026-11-27)
+  - [x] Implementation done, acceptance tests green, CI green (PR #6, 9104427)
+  - [ ] Refactoring validated (acceptance + full tests green after refactor): no refactoring commit recorded for this feature
   - [x] Default capacity measured and recorded (37,000 qps, 2026-12-02)
   - [ ] Demo validated by UoR
 - Risks:

@@ -305,7 +305,7 @@ lists loaded and no DNS load. The bound comes from four points:
 4. **At most 4,096 admitted queries are in flight** (decision D-1).
    Without it, point 2 depends on the upstream: with an upstream that
    times out (3 s by default), C × 3 s goroutines wait, e.g. 111,000 at
-   C = 37,000, 1–3.5 GB. With it, they hold at most
+   C = 37,000, 0.9–3.5 GB. With it, they hold at most
    4,096 × 32 KB = 128 MB of stacks.
 
 The in-flight count is `Admission.inFlight`, an `atomic.Int64`. Today
