@@ -961,12 +961,13 @@ func mtlsBootstrapFromLeader(node *cluster.NodeYAML) error {
 
 // prepareDNSConfig returns the function that fills the defaults and the
 // node-local settings of a configuration before the DNS handler is built
-// from it.
+// from it. It fills them in a copy, because the configuration a rebuild
+// gets is also the one `App.GetCfg` returns to the API handlers.
 func prepareDNSConfig(node *cluster.NodeYAML) func(*config.Config) *config.Config {
 	return func(cfg *config.Config) *config.Config {
-		cfg.Defaults()
-		mergeNodeLocal(cfg, node)
-		return cfg
+		out := cfg.WithDefaults()
+		mergeNodeLocal(out, node)
+		return out
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -449,7 +450,21 @@ type AuthConfig struct {
 	SessionTimeoutSeconds int   `yaml:"session_timeout_seconds,omitempty" json:"session_timeout_seconds,omitempty"`
 }
 
-// Defaults fills in zero values with sensible defaults.
+// WithDefaults returns a copy of c with Defaults applied, and leaves c
+// unchanged. The copy has its own DNS.UpstreamResolvers and
+// LocalDNS.Entries, the slices Defaults writes into, and shares every
+// other slice, map and pointer with c: only its value fields may be
+// changed.
+func (c *Config) WithDefaults() *Config {
+	out := *c
+	out.DNS.UpstreamResolvers = slices.Clone(c.DNS.UpstreamResolvers)
+	out.LocalDNS.Entries = slices.Clone(c.LocalDNS.Entries)
+	out.Defaults()
+	return &out
+}
+
+// Defaults fills in zero values with sensible defaults. When it writes
+// into a new slice, WithDefaults must copy that slice too.
 func (c *Config) Defaults() {
 	if c.Version == 0 {
 		c.Version = SchemaVersion
