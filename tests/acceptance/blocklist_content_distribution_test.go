@@ -32,8 +32,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/miekg/dns"
 )
 
 const (
@@ -575,17 +573,12 @@ func TestBlocklistContentSurvivesRestartOffline(t *testing.T) {
 	}
 }
 
-// bcdWaitDNSAnswer waits until n answers a DNS query with any response code,
-// which is the moment it starts serving DNS.
+// bcdWaitDNSAnswer waits until n answers a DNS query with a response other
+// than REFUSED, which is the moment it starts serving DNS: a node that has
+// not loaded its lists yet answers REFUSED (TS-DnsStartupReadiness § 3).
 func bcdWaitDNSAnswer(t *testing.T, n *ClusterNode, within time.Duration) {
 	t.Helper()
-	client := &dns.Client{Net: "udp", Timeout: 500 * time.Millisecond}
-	m := new(dns.Msg)
-	m.SetQuestion(dns.Fqdn("probe.example.test"), dns.TypeA)
-	waitFor(t, within, func() bool {
-		r, _, err := client.Exchange(m, n.DNSAddr)
-		return err == nil && r != nil
-	}, "node %s does not answer DNS queries", n.NodeID)
+	waitDNSAnswered(t, n.DNSAddr, "probe.example.test", within)
 }
 
 // @fsid:FS-BlocklistContentNewNodeCopiesOnJoin

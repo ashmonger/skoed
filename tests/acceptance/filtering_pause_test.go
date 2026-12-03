@@ -261,14 +261,15 @@ func assertNotBlockedAsClient(t *testing.T, n *Node, clientIP string) {
 	}
 }
 
-// pollUntilNotBlocked polls DNS until doubleclick.net resolves (not NXDOMAIN)
-// or maxWait expires.
+// pollUntilNotBlocked polls DNS until doubleclick.net resolves (neither
+// NXDOMAIN nor REFUSED, which a node that has not loaded its lists yet
+// answers) or maxWait expires.
 func pollUntilNotBlocked(t *testing.T, n *Node, maxWait time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(maxWait)
 	for time.Now().Before(deadline) {
 		r := dnsQuery(t, n.DNSAddr, "doubleclick.net", dns.TypeA)
-		if r.Rcode != dns.RcodeNameError {
+		if r.Rcode != dns.RcodeNameError && r.Rcode != dns.RcodeRefused {
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -385,7 +386,9 @@ func TestFilterPauseGlobalSurvivesRestart(t *testing.T) {
 		t.Fatalf("after restart: GET /api/v1/filtering/pause should still report active=true")
 	}
 
-	// DNS: domain should still not be blocked.
+	// DNS: domain should still not be blocked. A node that has not loaded
+	// its lists yet answers REFUSED, which assertNotBlocked would accept.
+	waitDNSAnswered(t, node.DNSAddr, "doubleclick.net", readyTimeout)
 	assertNotBlocked(t, node)
 }
 
