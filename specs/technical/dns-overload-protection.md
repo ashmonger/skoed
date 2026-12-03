@@ -598,6 +598,10 @@ the 5-minute phases of FS-DnsOverloadRecoversWhenLoadDrops are cut to
 1 minute; the 1-minute and 10-second runs keep their durations. Every
 other criterion of the functional spec is unchanged, including the
 first second excluded at 2 × C and the 5-second window after the drop.
+In FS-DnsOverloadFilteringKept, the tracker sends each query at a
+random time within its 10 ms slot, with the seed logged, instead of at
+an even rate: on fixed grids its share of the tokens depended only on
+the phase between the two clients (UoR, 2026-12-03).
 The window in which the memory must be back within 50 MB after the drop
 is also 1 minute in CI (UoR, 2026-11-27).
 The full-length runs at the default C are the bench runs of § 9.2,
