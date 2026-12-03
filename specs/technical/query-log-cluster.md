@@ -21,7 +21,7 @@ Splits the query log into two layers:
                           └─────────────────────────────────┘
                                          ▲
                                          │ stats.commit_hour FSM cmd
-                                         │ (one per node per hour)
+                                         │ (one per node per flush, ~60 s)
 ┌────────────┐  raw entries  ┌──────────────────────┐
 │ DNS query  │──────────────▶│ querylog.bbolt        │ (per node)
 └────────────┘               │  bounded ring buffer  │
@@ -33,8 +33,9 @@ Splits the query log into two layers:
 
 ## HourlyAggregate
 
-The unit committed once per node per hour. Schema (matches the OpenAPI
-`HourlyAggregate`):
+The row stored per node per hour, the sum of the node's flushes for that
+hour; each flush commits one with the counts since the previous flush.
+Schema (matches the OpenAPI `HourlyAggregate`):
 
 ```json
 {
@@ -68,15 +69,20 @@ The unit committed once per node per hour. Schema (matches the OpenAPI
 ## Commit cadence
 
 ```
-T+0:00  hour bucket opens locally
-T+0:00..T+1:00  in-memory counters accumulate
-T+1:00  flush: encode HourlyAggregate → raft.Apply(stats.commit_hour)
-        once committed, in-memory counters reset
+T+0s    first query: bucket opens locally, for the current hour
+T+0s..T+60s  in-memory counters accumulate
+T+60s   flush: encode HourlyAggregate → raft.Apply(stats.commit_hour)
+        the bucket is detached; the next query opens a new one
+        the FSM adds the flush to the stored hour (TS-QueryLogAggregates §5)
+...     the same every 60 seconds; a flush is also due on the hour
+        boundary, and the next bucket belongs to the new hour
 ```
 
-If the leader is unreachable when a flush is due, the node retains the
-counters and retries every 30 seconds. Counters survive process restart by
-re-reading the local raw log.
+If the leader is unreachable when a flush is due, the node keeps the
+failed aggregate unchanged and resends it every 30 seconds, with the same
+`flush_seq`, so a commit that was applied after all is not counted twice.
+The bucket and the failed aggregate are kept in memory only: counts not
+committed when the process exits are lost.
 
 ## Cluster stats query
 

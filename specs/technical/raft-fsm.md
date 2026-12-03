@@ -54,7 +54,7 @@ the shape:
 | `auth.set_credentials` | `{ username, password_hash }` | Writes `config/auth` |
 | `token.create` | `{ token_hash, expires_at }` | Writes `cluster/tokens/<hash>` |
 | `token.consume` | `{ token_hash }` | Deletes `cluster/tokens/<hash>` |
-| `stats.commit_hour` | `HourlyAggregate` | Writes `stats/<node_id>/<hour_unix>` |
+| `stats.commit_hour` | `HourlyAggregate` of one flush, with `flush_seq` | Adds it to `stats/<node_id>/<hour_unix>`, unless that `flush_seq` was already applied (TS-QueryLogAggregates §5) |
 | `stats.prune` | `{ before }` | Deletes `stats/*/<hour_unix>` where `hour_unix < before` |
 | `config.import` | full M1 config snapshot | Replays into bbolt as a single atomic command |
 
@@ -64,8 +64,10 @@ the shape:
 - Tokens are stored as a hash, never as plaintext. The leader returns the
   plaintext token to the caller exactly once.
 - `stats.commit_hour` is the only high-frequency command — at most one per
-  node per hour, so cluster-wide throughput is `(node_count / 3600) Hz` —
-  negligible for Raft.
+  node per minute (plus one at each hour boundary), so cluster-wide
+  throughput is about `(node_count / 60) Hz` — negligible for Raft. It
+  adds to the stored row, so it is made idempotent by its `flush_seq`: a
+  replayed or resent flush is skipped.
 
 ## Apply semantics
 

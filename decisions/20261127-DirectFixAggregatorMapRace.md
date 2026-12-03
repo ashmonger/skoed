@@ -1,5 +1,8 @@
 # Direct fix for the stats aggregator map race
 
+Superseded in part by `decisions/20261203-StatsHourMergeOnCommit.md`:
+the restore path on commit failure (option 1) is replaced.
+
 ## Context
 
 On 2026-11-27, the DNS overload acceptance tests (branch
