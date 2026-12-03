@@ -47,6 +47,16 @@ func validateLocalDNSEntry(req localDNSEntryRequest) string {
 	return ""
 }
 
+// localDNSEntryExists reports whether cfg holds a local DNS entry with id.
+func localDNSEntryExists(cfg *config.Config, id string) bool {
+	for _, e := range cfg.LocalDNS.Entries {
+		if e.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
 // ListLocalDNS handles GET /api/v1/local-dns.
 func (h *Handler) ListLocalDNS(w http.ResponseWriter, r *http.Request) {
 	cfg := h.app.GetCfg()
@@ -91,10 +101,12 @@ func (h *Handler) CreateLocalDNSEntry(w http.ResponseWriter, r *http.Request) {
 		TTL:      req.TTL,
 	}
 
-	if err := h.app.WithWriteLock(func(cfg *config.Config) error {
-		cfg.LocalDNS.Entries = append(cfg.LocalDNS.Entries, entry)
-		return nil
-	}); err != nil {
+	cl := h.app.GetCluster()
+	if cl == nil {
+		writeError(w, http.StatusServiceUnavailable, "cluster not available")
+		return
+	}
+	if err := cl.UpsertLocalDNS(entry); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -137,29 +149,24 @@ func (h *Handler) UpdateLocalDNSEntry(w http.ResponseWriter, r *http.Request) {
 		req.TTL = 300
 	}
 
-	found := false
-	var updated config.LocalDNSEntry
-
-	if err := h.app.WithWriteLock(func(cfg *config.Config) error {
-		for i := range cfg.LocalDNS.Entries {
-			if cfg.LocalDNS.Entries[i].ID == id {
-				cfg.LocalDNS.Entries[i].Hostname = req.Hostname
-				cfg.LocalDNS.Entries[i].Type = req.Type
-				cfg.LocalDNS.Entries[i].Value = req.Value
-				cfg.LocalDNS.Entries[i].TTL = req.TTL
-				updated = cfg.LocalDNS.Entries[i]
-				found = true
-				return nil
-			}
-		}
-		return nil
-	}); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if !localDNSEntryExists(h.app.GetCfg(), id) {
+		writeError(w, http.StatusNotFound, "local DNS entry not found")
 		return
 	}
-
-	if !found {
-		writeError(w, http.StatusNotFound, "local DNS entry not found")
+	updated := config.LocalDNSEntry{
+		ID:       id,
+		Hostname: req.Hostname,
+		Type:     req.Type,
+		Value:    req.Value,
+		TTL:      req.TTL,
+	}
+	cl := h.app.GetCluster()
+	if cl == nil {
+		writeError(w, http.StatusServiceUnavailable, "cluster not available")
+		return
+	}
+	if err := cl.UpsertLocalDNS(updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -178,27 +185,17 @@ func (h *Handler) UpdateLocalDNSEntry(w http.ResponseWriter, r *http.Request) {
 // DeleteLocalDNSEntry handles DELETE /api/v1/local-dns/{id}.
 func (h *Handler) DeleteLocalDNSEntry(w http.ResponseWriter, r *http.Request) {
 	id := urlParam(r, "id")
-	found := false
-
-	if err := h.app.WithWriteLock(func(cfg *config.Config) error {
-		for i, e := range cfg.LocalDNS.Entries {
-			if e.ID == id {
-				cfg.LocalDNS.Entries = append(
-					cfg.LocalDNS.Entries[:i],
-					cfg.LocalDNS.Entries[i+1:]...,
-				)
-				found = true
-				return nil
-			}
-		}
-		return nil
-	}); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if !localDNSEntryExists(h.app.GetCfg(), id) {
+		writeError(w, http.StatusNotFound, "local DNS entry not found")
 		return
 	}
-
-	if !found {
-		writeError(w, http.StatusNotFound, "local DNS entry not found")
+	cl := h.app.GetCluster()
+	if cl == nil {
+		writeError(w, http.StatusServiceUnavailable, "cluster not available")
+		return
+	}
+	if err := cl.DeleteLocalDNS(id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 

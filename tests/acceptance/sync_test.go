@@ -16,6 +16,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -178,6 +179,85 @@ func TestClusterConfigSyncLocalDnsRaftEntrySize(t *testing.T) {
 			t.Errorf("with %s existing entries, each local DNS write adds %d bytes to the Raft log, want at most %d",
 				r.existing, perWrite, maxBytesPerWrite)
 		}
+	}
+}
+
+// FS-ClusterConfigSyncLocalDns during a rolling upgrade: an upgraded
+// leader commits `local_dns.upsert` and `local_dns.delete`, and a node of
+// the previous release (SKOED_PREVIOUS_BINARY) applies them, since every
+// release has had both commands since M2.
+func TestClusterConfigSyncLocalDnsMixedVersions(t *testing.T) {
+	t.Parallel()
+	prev := os.Getenv("SKOED_PREVIOUS_BINARY")
+	if prev == "" {
+		t.Skip("SKOED_PREVIOUS_BINARY is not set: this test needs the previous release")
+	}
+	if _, err := os.Stat(prev); err != nil {
+		t.Fatalf("SKOED_PREVIOUS_BINARY: %v", err)
+	}
+	current := skoedBinary(t)
+
+	c := startClusterWithBinary(t, 3, nil, prev)
+	c.SetBinary(current)
+	for i := 0; i < 2; i++ {
+		c.KillNode(t, i)
+		c.RestartNode(t, i)
+		c.WaitConverged(t)
+	}
+	// Node 2 keeps the previous release. While it is the leader, restart
+	// it so that an upgraded node takes over.
+	old := c.Node(2)
+	leader := c.Leader(t)
+	for attempt := 0; leader == old; attempt++ {
+		if attempt == 5 {
+			t.Fatalf("node %s (previous release) is still the leader after %d restarts", old.NodeID, attempt)
+		}
+		c.SetBinary(prev)
+		c.KillNode(t, 2)
+		c.RestartNode(t, 2)
+		c.SetBinary(current)
+		c.WaitConverged(t)
+		leader = c.Leader(t)
+	}
+
+	resp := leader.apiDo(t, "POST", "/api/v1/local-dns", mustJSON(t, map[string]any{
+		"hostname": "mixed.lab", "type": "A", "value": "192.168.1.70", "ttl": 300,
+	}))
+	var entry localDNSEntry
+	if err := json.NewDecoder(resp.Body).Decode(&entry); err != nil {
+		t.Fatalf("decode local DNS entry: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 201 {
+		t.Fatalf("create local DNS entry via %s: status %d", leader.NodeID, resp.StatusCode)
+	}
+	c.WaitConverged(t)
+	assertAnswerA(t, dnsQuery(t, old.DNSAddr, "mixed.lab", dns.TypeA), "192.168.1.70")
+
+	resp = leader.apiDo(t, "PUT", "/api/v1/local-dns/"+entry.ID, mustJSON(t, map[string]any{
+		"hostname": "mixed.lab", "type": "A", "value": "192.168.1.71", "ttl": 300,
+	}))
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("update local DNS entry via %s: status %d", leader.NodeID, resp.StatusCode)
+	}
+	c.WaitConverged(t)
+	assertAnswerA(t, dnsQuery(t, old.DNSAddr, "mixed.lab", dns.TypeA), "192.168.1.71")
+
+	resp = leader.apiDo(t, "DELETE", "/api/v1/local-dns/"+entry.ID, "")
+	resp.Body.Close()
+	if resp.StatusCode != 204 {
+		t.Fatalf("delete local DNS entry via %s: status %d", leader.NodeID, resp.StatusCode)
+	}
+	c.WaitConverged(t)
+	resp = old.apiDo(t, "GET", "/api/v1/local-dns", "")
+	var entries []localDNSEntry
+	if err := json.NewDecoder(resp.Body).Decode(&entries); err != nil {
+		t.Fatalf("decode local DNS list of %s: %v", old.NodeID, err)
+	}
+	resp.Body.Close()
+	if len(entries) != 0 {
+		t.Errorf("node %s (previous release) still lists %v after the delete", old.NodeID, entries)
 	}
 }
 
