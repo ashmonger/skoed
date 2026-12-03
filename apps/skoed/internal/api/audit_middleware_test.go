@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -72,6 +73,54 @@ func TestAuditMiddlewarePassesLargeJSONBodyToHandler(t *testing.T) {
 	}
 	if len(got) != 1000 || got[999] != "d0999.blocked.example.com" {
 		t.Fatalf("handler decoded %d domains, want 1000 ending with d0999.blocked.example.com", len(got))
+	}
+}
+
+// brokenBody returns its data, then fails once with err, as a request body
+// does when the client disconnects in the middle of the upload. Later reads
+// return io.EOF: the error is not repeated (`bufio.Reader` clears its error
+// once it has returned it), so a reader that comes after it sees a body that
+// ends early.
+type brokenBody struct {
+	data     []byte
+	err      error
+	returned bool
+}
+
+func (b *brokenBody) Read(p []byte) (int, error) {
+	if len(b.data) == 0 {
+		if b.returned {
+			return 0, io.EOF
+		}
+		b.returned = true
+		return 0, b.err
+	}
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	return n, nil
+}
+
+// When reading the body fails during the audit copy, the handler sees the
+// same error after the bytes read so far, not a body that ends early.
+func TestAuditMiddlewarePassesBodyReadErrorToHandler(t *testing.T) {
+	readErr := errors.New("connection reset by peer")
+
+	var seen []byte
+	var gotErr error
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen, gotErr = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusBadRequest)
+	})
+	h := (&App{}).auditMiddleware(next)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/blocklists",
+		&brokenBody{data: []byte(`{"id":"cut`), err: readErr})
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	if !errors.Is(gotErr, readErr) {
+		t.Fatalf("handler read error = %v, want %v", gotErr, readErr)
+	}
+	if string(seen) != `{"id":"cut` {
+		t.Fatalf("handler read %q before the error, want %q", seen, `{"id":"cut`)
 	}
 }
 
