@@ -155,3 +155,6 @@ None.
 
 - **Q**: DNS overload acceptance tests — FS-DnsOverloadFilteringKept is fragile (0 NXDOMAIN out of 1,000 in one run, 63 in another) because the tracker and background loads send on the same time grid and admission has no per-client fairness, so each tracker query arrives at the same instant as a background query that usually takes the token. How should the test avoid it?
   **A**: Start the tracker load half a background slot after its 2 s lead: 1.25 ms = 1/(2 × 400 queries per second), derived from the background rate, so the tracker queries fall halfway between two background queries; the pass criteria are unchanged. The first approval (2026-11-27) said 5 ms, half the tracker's own slot, which still falls on the 2.5 ms background slots. — UoR, 2026-11-30
+
+- **Q**: DNS startup readiness — is the functional specification (specs/functional/dns-startup-readiness.feature, 7 scenarios) validated? Options: Validate as is / Validate with changes / Defer.
+  **A**: Validate as is. — UoR, 2026-12-03

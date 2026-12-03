@@ -16,8 +16,8 @@ Feature: DNS startup readiness
   FS-BlocklistContentSurvivesRestartOffline
   (blocklist-content-distribution.feature) still holds.
 
-  Decisions validated by the UoR on 2026-11-27; specification pending
-  final UoR validation. Lines starting with "# Decided" record those
+  Decisions validated by the UoR on 2026-11-27; specification validated
+  by the UoR on 2026-12-03. Lines starting with "# Decided" record those
   decisions; lines starting with "# Derived:" say where a number comes
   from.
 

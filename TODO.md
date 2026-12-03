@@ -620,8 +620,10 @@ Found on the home cluster on 2026-11-25: 511k replicated domains, a 1.8 GB
   hourStart), so the stored hour holds only the last flush window's
   counts, not the whole hour (found while fixing the aggregator crash,
   2026-11-27); needs a UoR decision
-- [ ] Specs — DNS startup readiness: decisions validated 2026-11-27,
-  functional spec awaiting final UoR validation
+- [x] Specs — DNS startup readiness: decisions validated 2026-11-27,
+  functional spec validated by the UoR — 2026-12-03
+- [ ] DNS startup readiness: technical spec — awaiting UoR validation
+  (branch `feature/dns-startup-readiness`)
 - [ ] Raft — each `local-dns` write adds 45–56 KB to the Raft log and writes
   slow down as records accumulate (132 → 11 writes/s at 12,000 records)
 - [ ] Blocklists — OISD in auto format loads 11 junk entries: `detectFormat`
