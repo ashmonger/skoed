@@ -3,6 +3,7 @@ package log
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -181,10 +182,13 @@ func TestAggregatorObservationDuringSuccessfulCommitIsKept(t *testing.T) {
 	}
 }
 
-// Counters observed before a failed commit, and while it was in progress,
-// are part of the next successful commit, which keeps the hour of the
-// first observation even when the retry happens after the hour boundary.
-func TestAggregatorFailedCommitIsRetriedWithAllCounters(t *testing.T) {
+// A failed commit is retried after the backoff with the same aggregate:
+// same counters, same hour (even when the retry happens after the hour
+// boundary) and same FlushSeq, so the FSM can tell whether it already
+// applied it. Queries observed during and after the failed commit are not
+// added to it: they are committed after it, in an aggregate with a higher
+// FlushSeq.
+func TestAggregatorFailedCommitIsRetriedUnchanged(t *testing.T) {
 	fc := &fakeCommitter{failNext: 1}
 	a := NewAggregator(AggregatorConfig{NodeID: "n1", FlushInterval: time.Minute, TopN: 20}, fc)
 
@@ -199,12 +203,6 @@ func TestAggregatorFailedCommitIsRetriedWithAllCounters(t *testing.T) {
 	a.tryFlush(failedAt, false)
 	fc.duringCommit = nil
 
-	exists, gotHour, gotOpened, total := a.bucketState()
-	if !exists || total != 4 || !gotHour.Equal(hourStart) || !gotOpened.Equal(openedAt) {
-		t.Fatalf("bucket after failed commit: exists=%v total=%d hourStart=%v openedAt=%v, want total 4, hourStart %v, openedAt %v",
-			exists, total, gotHour, gotOpened, hourStart, openedAt)
-	}
-
 	a.Observe("10.0.0.1", "a.example.com", OutcomeCached)
 
 	// No retry before the backoff.
@@ -217,20 +215,32 @@ func TestAggregatorFailedCommitIsRetriedWithAllCounters(t *testing.T) {
 	retryAt := hourStart.Add(time.Hour).Add(retryBackoff)
 	a.tryFlush(retryAt, false)
 
-	_, committed := fc.snapshot()
-	if len(committed) != 1 {
-		t.Fatalf("committed %d aggregates, want 1", len(committed))
+	calls, committed := fc.snapshot()
+	if calls != 3 || len(committed) != 2 {
+		t.Fatalf("commit calls = %d, committed %d aggregates, want 3 calls (failed, retry, next) and 2 aggregates", calls, len(committed))
 	}
-	agg := committed[0]
-	if agg.HourStart != hourStart.Unix() {
-		t.Errorf("HourStart = %d, want %d", agg.HourStart, hourStart.Unix())
+	retried, next := committed[0], committed[1]
+	if retried.HourStart != hourStart.Unix() {
+		t.Errorf("retried HourStart = %d, want %d", retried.HourStart, hourStart.Unix())
 	}
-	if agg.Total != 5 || agg.Forwarded != 3 || agg.Blocked != 1 || agg.Cached != 1 {
-		t.Errorf("counters = total %d forwarded %d blocked %d cached %d, want 5/3/1/1", agg.Total, agg.Forwarded, agg.Blocked, agg.Cached)
+	if retried.Total != 3 || retried.Forwarded != 3 || retried.Blocked != 0 || retried.Cached != 0 {
+		t.Errorf("retried counters = total %d forwarded %d blocked %d cached %d, want 3/3/0/0", retried.Total, retried.Forwarded, retried.Blocked, retried.Cached)
 	}
-	wantDomains := []cluster.NameCount{{Name: "a.example.com", Count: 4}, {Name: "b.example.com", Count: 1}}
-	if fmt.Sprint(agg.TopDomains) != fmt.Sprint(wantDomains) {
-		t.Errorf("TopDomains = %v, want %v", agg.TopDomains, wantDomains)
+	wantDomains := []cluster.NameCount{{Name: "a.example.com", Count: 3}}
+	if fmt.Sprint(retried.TopDomains) != fmt.Sprint(wantDomains) {
+		t.Errorf("retried TopDomains = %v, want %v", retried.TopDomains, wantDomains)
+	}
+	if retried.FlushSeq == 0 {
+		t.Error("retried FlushSeq is 0, want a sequence")
+	}
+	if next.Total != 2 || next.Blocked != 1 || next.Cached != 1 {
+		t.Errorf("next counters = total %d blocked %d cached %d, want 2/1/1", next.Total, next.Blocked, next.Cached)
+	}
+	if next.FlushSeq <= retried.FlushSeq {
+		t.Errorf("next FlushSeq %d <= retried FlushSeq %d", next.FlushSeq, retried.FlushSeq)
+	}
+	if next.TopN != 20 || retried.TopN != 20 {
+		t.Errorf("TopN = %d and %d, want 20", retried.TopN, next.TopN)
 	}
 	if exists, _, _, _ := a.bucketState(); exists {
 		t.Error("bucket still present after the successful retry")
@@ -243,8 +253,8 @@ func TestAggregatorFailedCommitIsRetriedWithAllCounters(t *testing.T) {
 	}
 }
 
-// A failed final flush on stop keeps the counters in the bucket, as a
-// failed periodic flush does.
+// A failed final flush on stop keeps the counters, and the next flush
+// commits them for the same hour.
 func TestAggregatorFailedStopFlushKeepsCounters(t *testing.T) {
 	fc := &fakeCommitter{failNext: 1}
 	a := NewAggregator(AggregatorConfig{NodeID: "n1", FlushInterval: time.Minute, TopN: 20}, fc)
@@ -252,9 +262,121 @@ func TestAggregatorFailedStopFlushKeepsCounters(t *testing.T) {
 	_, hourStart, _, _ := a.bucketState()
 
 	a.tryFlush(time.Now(), true)
+	a.tryFlush(time.Now(), true)
 
-	exists, gotHour, _, total := a.bucketState()
-	if !exists || total != 1 || !gotHour.Equal(hourStart) {
-		t.Fatalf("bucket after failed stop flush: exists=%v total=%d hourStart=%v, want total 1, hourStart %v", exists, total, gotHour, hourStart)
+	_, committed := fc.snapshot()
+	if len(committed) != 1 || committed[0].Total != 1 || committed[0].Local != 1 || committed[0].HourStart != hourStart.Unix() {
+		t.Fatalf("committed = %+v, want one aggregate with total 1, local 1 for hour %d", committed, hourStart.Unix())
+	}
+}
+
+// storeCommitter applies each aggregate to a real cluster store, as the
+// Raft FSM does on every node. failBefore makes the next commits fail
+// without applying them (no leader, Raft busy); failAfter makes the next
+// commits fail after applying them, as when the Raft apply or the forward
+// to the leader times out on the caller's side but the entry is committed.
+type storeCommitter struct {
+	store      *cluster.Store
+	failBefore int
+	failAfter  int
+}
+
+func (s *storeCommitter) CommitHourlyAggregate(agg cluster.HourAggregate) error {
+	if s.failBefore > 0 {
+		s.failBefore--
+		return errors.New("no leader currently elected")
+	}
+	raw, err := cluster.Encode(cluster.CmdStatsCommitHour, cluster.StatsCommitHourPayload{
+		NodeID:    agg.NodeID,
+		HourUnix:  agg.HourStart,
+		Aggregate: agg,
+	})
+	if err != nil {
+		return err
+	}
+	if err := s.store.Apply(raw); err != nil {
+		return err
+	}
+	if s.failAfter > 0 {
+		s.failAfter--
+		return errors.New("timed out enqueuing operation")
+	}
+	return nil
+}
+
+func (s *storeCommitter) IsLeader() bool { return true }
+
+func (s *storeCommitter) storedTotal(t *testing.T, node string) int {
+	t.Helper()
+	total := 0
+	if err := s.store.AggregatesIter(func(agg cluster.HourAggregate) error {
+		if agg.NodeID == node {
+			total += agg.Total
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return total
+}
+
+// FS-QueryLogAggregatesPerNodePerHour: after several flushes in the hour,
+// a commit that failed before being applied and one that failed after
+// being applied, the stored hour holds every observed query once.
+func TestAggregatorStoredHourEqualsTrueTotalAfterFailedCommits(t *testing.T) {
+	s, err := cluster.OpenStore(filepath.Join(t.TempDir(), "store.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	sc := &storeCommitter{store: s}
+	a := NewAggregator(AggregatorConfig{NodeID: "n1", FlushInterval: time.Minute, TopN: 20}, sc)
+
+	observed := 0
+	observe := func(n int) {
+		for i := 0; i < n; i++ {
+			a.Observe("10.0.0.1", "a.example.com", OutcomeForwarded)
+			observed++
+		}
+	}
+	// flushAt returns a time at which the current bucket is due and any
+	// retry backoff has elapsed.
+	flushAt := func() time.Time {
+		_, _, openedAt, _ := a.bucketState()
+		a.mu.Lock()
+		retry := a.nextRetryAfter
+		a.mu.Unlock()
+		at := openedAt.Add(time.Minute)
+		if retry.After(at) {
+			at = retry
+		}
+		return at
+	}
+
+	// Plain flushes within the hour.
+	observe(5)
+	a.tryFlush(flushAt(), false)
+	observe(7)
+	a.tryFlush(flushAt(), false)
+
+	// Applied, but reported as failed; then retried.
+	observe(4)
+	sc.failAfter = 1
+	at := flushAt()
+	a.tryFlush(at, false)
+	observe(2)
+	a.tryFlush(at.Add(retryBackoff), false)
+
+	// Not applied, then retried.
+	observe(3)
+	sc.failBefore = 1
+	at = flushAt()
+	a.tryFlush(at, false)
+	observe(1)
+	a.tryFlush(at.Add(retryBackoff), false)
+	a.tryFlush(time.Now(), true)
+
+	if got := sc.storedTotal(t, "n1"); got != observed {
+		t.Fatalf("stored total = %d, want %d (every observed query once)", got, observed)
 	}
 }

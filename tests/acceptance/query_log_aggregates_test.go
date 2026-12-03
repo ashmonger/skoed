@@ -50,6 +50,62 @@ func TestQueryLogAggregatesPerNodePerHour(t *testing.T) {
 	}
 }
 
+// FS-QueryLogAggregatesPerNodePerHour
+//
+// The stored hour holds the whole hour, not only the last flush: queries
+// sent in three batches, each committed by its own flush (1 s in test
+// mode), add up in the replicated row of each node. One node commits as
+// the leader, the other forwards its aggregate to the leader. Each batch is sent
+// only once the previous one is visible, so every batch is a separate
+// flush and commit.
+func TestQueryLogAggregatesHourHoldsEveryFlush(t *testing.T) {
+	t.Parallel()
+	c := startClusterWithEnv(t, 2, []string{
+		"SKOED_TEST_MODE=1",
+		"SKOED_TEST_AGGREGATE_FLUSH_SECONDS=1",
+	})
+	c.MustCreateBlocklist(t, c.Leader(t), "ads", "tracker.example.com")
+	waitForBlocklist(t, c.Node(1), "ads", 10*time.Second)
+
+	batches := [][2]int{{4, 3}, {5, 3}, {6, 3}} // queries to node 0, node 1
+	want := [2]int{}
+	for b, batch := range batches {
+		for i := 0; i < 2; i++ {
+			for j := 0; j < batch[i]; j++ {
+				dnsQuery(t, c.Node(i).DNSAddr, "tracker.example.com", dns.TypeA)
+			}
+			want[i] += batch[i]
+		}
+		// Every node's replica shows both nodes' totals for the hour.
+		for r := 0; r < 2; r++ {
+			reader := c.Node(r)
+			var got [2]int
+			waitFor(t, 15*time.Second, func() bool {
+				got = storedNodeTotals(t, reader, c.Node(0).NodeID, c.Node(1).NodeID)
+				return got == want
+			}, "after batch %d, %s stores totals %v for (%s, %s), want %v",
+				b+1, reader.NodeID, &got, c.Node(0).NodeID, c.Node(1).NodeID, want)
+		}
+	}
+}
+
+// storedNodeTotals sums the stored per-hour totals of each of the two nodes,
+// as read from n's replica. A run that crosses an hour boundary has two rows
+// per node; the sum is the same.
+func storedNodeTotals(t *testing.T, n *ClusterNode, node0, node1 string) [2]int {
+	t.Helper()
+	var got [2]int
+	for _, p := range mustClusterStats(t, n).PerNode {
+		switch p.NodeID {
+		case node0:
+			got[0] += p.Total
+		case node1:
+			got[1] += p.Total
+		}
+	}
+	return got
+}
+
 // FS-QueryLogAggregatesClusterStats
 func TestQueryLogAggregatesClusterStats(t *testing.T) {
 	t.Parallel()

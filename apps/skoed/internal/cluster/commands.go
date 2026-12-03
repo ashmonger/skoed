@@ -364,6 +364,14 @@ type HourAggregate struct {
 	Local       int            `json:"local"`
 	TopDomains  []NameCount    `json:"top_domains"`
 	TopClients  []NameCount    `json:"top_clients"`
+	// FlushSeq identifies one flush of the node's aggregator; it increases
+	// with every flush, and a retried commit keeps it. In a stored row, it
+	// is the FlushSeq of the last flush added to the row. Zero for
+	// aggregates sent by nodes older than this field.
+	FlushSeq int64 `json:"flush_seq,omitempty"`
+	// TopN is the number of entries the aggregator keeps in TopDomains and
+	// TopClients. Zero for aggregates sent by nodes older than this field.
+	TopN int `json:"top_n,omitempty"`
 }
 
 // NameCount is a (label, count) pair used inside HourAggregate for top-N
