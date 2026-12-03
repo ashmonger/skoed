@@ -6,7 +6,9 @@
 //   - cluster.Followers()         — non-leader members
 //   - cluster.AddNode()           — enrol a fresh node via join token
 //   - cluster.KillNode(i)         — kill node by index (data dir preserved)
+//   - cluster.StopNode(i)         — stop node with SIGTERM (data dir preserved)
 //   - cluster.RestartNode(i)      — restart a killed node from its data dir
+//   - cluster.RejoinWiped(i)      — wipe node, rejoin it with a new token
 //   - cluster.WaitConverged()     — block until all nodes share leader's commit_index
 //   - cluster.MustCreateToken()   — POST /cluster/tokens; return token string
 //
@@ -29,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
 	"gopkg.in/yaml.v3"
 )
 
@@ -950,6 +953,148 @@ func (c *Cluster) KillNode(t *testing.T, i int) {
 func killedBySIGKILL(ps *os.ProcessState) bool {
 	ws, ok := ps.Sys().(syscall.WaitStatus)
 	return ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL
+}
+
+// stopNodeTimeout bounds the wait for a node to exit after SIGTERM.
+const stopNodeTimeout = 30 * time.Second
+
+// StopNode stops a node's process with SIGTERM, as a service manager does
+// on a stop, and waits for it to exit. It returns the time the exit was
+// seen. The data directory is kept, so RestartNode or startProcess can
+// start the node again with the same Raft identity. KillNode sends SIGKILL
+// instead.
+//
+// If the process had already exited on its own, or does not exit within
+// stopNodeTimeout, the test fails.
+func (c *Cluster) StopNode(t *testing.T, i int) time.Time {
+	t.Helper()
+	n := c.Node(i)
+	if n.killed {
+		t.Fatalf("StopNode: node %s is not running", n.NodeID)
+	}
+	if n.Node.hasExited() {
+		t.Fatalf("node %s exited on its own before StopNode%s", n.NodeID, exitReport(n.Node))
+	}
+	if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("send SIGTERM to node %s: %v", n.NodeID, err)
+	}
+	select {
+	case <-n.Node.exited:
+	case <-time.After(stopNodeTimeout):
+		// killed stays false, so the cleanup of startProcess kills it.
+		t.Fatalf("node %s did not exit within %s of SIGTERM", n.NodeID, stopNodeTimeout)
+	}
+	exitedAt := time.Now()
+	n.killed = true
+	return exitedAt
+}
+
+// RejoinWiped makes node i rejoin the cluster with no data, as in T8 of
+// demos/perf-5node-lxc/REPORT.md: it stops the node if it runs, removes
+// everything in its data directory, creates a join token on the leader,
+// writes a new config.yaml with that token and the node's own ID and
+// addresses, and starts the process. It returns the time just before the
+// start and does not wait for the node to be ready. The node's session
+// token is cleared: the caller logs in again if it needs the API.
+func (c *Cluster) RejoinWiped(t *testing.T, i int) time.Time {
+	t.Helper()
+	n := c.Node(i)
+	if n.DoHAddr != "" || n.DoTAddr != "" || n.DoH3Addr != "" || n.DNSCryptAddr != "" {
+		t.Fatalf("RejoinWiped: node %s has encrypted DNS listeners, which the rewritten config.yaml would drop", n.NodeID)
+	}
+	if !n.killed {
+		c.StopNode(t, i)
+	}
+	leader := c.Leader(t)
+	token := c.mustCreateToken(t, leader)
+
+	entries, err := os.ReadDir(n.DataDir)
+	if err != nil {
+		t.Fatalf("read data dir of %s: %v", n.NodeID, err)
+	}
+	for _, e := range entries {
+		if err := os.RemoveAll(filepath.Join(n.DataDir, e.Name())); err != nil {
+			t.Fatalf("wipe data dir of %s: %v", n.NodeID, err)
+		}
+	}
+	writeConfigYAML(t, n.DataDir, M2NodeConfig{
+		NodeID:              n.NodeID,
+		Host:                n.Host,
+		DNSPort:             n.DNSPort,
+		APIPort:             n.APIPort,
+		RaftPort:            n.RaftPort,
+		ClusterMTLSEnabled:  c.mtls,
+		BootstrapLeaderAddr: leader.APIBase,
+		BootstrapToken:      token,
+		UID:                 n.UID,
+	})
+	n.Node.sessionToken = ""
+	start := time.Now()
+	c.startProcess(t, n)
+	return start
+}
+
+// waitDNSAnswered sends an A query for name to addr every 100 ms until one
+// receives a response other than REFUSED, and returns that response. A
+// node that has not loaded its lists yet answers REFUSED
+// (TS-DnsStartupReadiness § 3), and a stopped one does not answer. The
+// test fails if no such response comes within the given duration.
+func waitDNSAnswered(t *testing.T, addr, name string, within time.Duration) *dns.Msg {
+	t.Helper()
+	client := &dns.Client{Net: "udp", Timeout: 500 * time.Millisecond}
+	m := new(dns.Msg)
+	m.SetQuestion(dns.Fqdn(name), dns.TypeA)
+	deadline := time.Now().Add(within)
+	last := "no response"
+	for {
+		r, _, err := client.Exchange(m, addr)
+		switch {
+		case err != nil:
+			last = err.Error()
+		case r.Rcode == dns.RcodeRefused:
+			last = "REFUSED"
+		default:
+			return r
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s did not answer %s with a response other than REFUSED within %s (last: %s)", addr, name, within, last)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// dnsStateOf reads GET /api/v1/cluster/status on n and returns the
+// dns_state of n's own entry (TS-DnsStartupReadiness § 5.2). present is
+// false when the entry has no dns_state. It returns an error when the
+// node does not answer 200, or lists no entry for itself; it never fails
+// the test, so it can be polled.
+func dnsStateOf(n *ClusterNode) (state string, present bool, err error) {
+	resp, err := n.apiDoNonFatal(http.MethodGet, "/api/v1/cluster/status", "")
+	if err != nil {
+		return "", false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false, fmt.Errorf("GET /api/v1/cluster/status on %s: status %d", n.NodeID, resp.StatusCode)
+	}
+	var s struct {
+		Nodes []struct {
+			NodeID   string  `json:"node_id"`
+			DNSState *string `json:"dns_state"`
+		} `json:"nodes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
+		return "", false, fmt.Errorf("decode cluster status of %s: %v", n.NodeID, err)
+	}
+	for _, e := range s.Nodes {
+		if e.NodeID == n.NodeID {
+			if e.DNSState == nil {
+				return "", false, nil
+			}
+			return *e.DNSState, true, nil
+		}
+	}
+	return "", false, fmt.Errorf("cluster status of %s lists no entry for %s", n.NodeID, n.NodeID)
 }
 
 // RestartNode brings a previously-killed node back up using the same data dir
