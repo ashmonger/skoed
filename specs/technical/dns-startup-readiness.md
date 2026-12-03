@@ -12,8 +12,8 @@ x-fsid-links:
 
 # TS-DnsStartupReadiness — refusing DNS queries until a node has loaded its lists
 
-Status: draft, awaiting UoR validation (revision 4, after the review of
-the third draft).
+Status: draft, awaiting UoR validation (revision 5, after the review of
+the fourth draft).
 
 Functional spec: `specs/functional/dns-startup-readiness.feature`
 (validated 2026-12-03). Target release: to be set by the UoR. Open
@@ -439,18 +439,19 @@ snapshot, in this order:
    creates its buckets and no entry;
 3. when the key is absent, set it:
    * `opts.Bootstrap` (`wantBootstrap`): `established`;
+   * `opts.ResetForJoin` (set only by `ResetRaftForJoin`, the web UI
+     join): `established` (see "A node that joins through the web UI"
+     below);
    * the log store has entries (`LastIndex() > 0`, raft-boltdb
      bolt_store.go:151) or a snapshot exists (`snaps.List()` not empty,
      hashicorp/raft file_snapshot.go:226): `established`. This is a
      node that ran a previous version and took part in a cluster: it
      holds at least the configuration entry of its bootstrap or join,
      or a snapshot that holds it;
-   * otherwise: `joining`. This covers a new node, a wiped node, a node
-     joining from the web UI (`ResetRaftForJoin` removes the stable
-     store, the log store and the snapshot directory, cluster.go:256-268,
-     then calls `newRaftNode`, cluster.go:294), and a node stopped after
-     its Raft files were created and before it received an entry or a
-     snapshot, on this version or on a previous one (§ 7.2).
+   * otherwise: `joining`. This covers a new node, a wiped node, and a
+     node stopped after its Raft files were created and before it
+     received an entry or a snapshot, on this version or on a previous
+     one (§ 7.2).
 
    A failed write of the key makes `newRaftNode` fail, as a failed
    open of a store does;
@@ -462,6 +463,20 @@ stopped at any point either has no entry, no snapshot and the key
 `joining` or absent (it starts `joining`), or has the key. A key
 present is the mode, whatever the log store holds.
 
+Two windows of this sequence are accepted:
+
+* A bootstrap node stopped between step 3 and `BootstrapCluster`
+  (raft.go:186-196), killed or with a Raft bind that fails, restarts
+  with `hasRaft` true, so `wantBootstrap` is false (main.go:139-140):
+  it never bootstraps, and as an `established` node with no leader it
+  answers after 20 s from its empty store. Today it answers at once
+  from the same empty store, so this is no worse.
+* A node killed in the few milliseconds between the creation of the
+  stable store (step 1) and the write of the key (step 3) has no key,
+  no entry and no snapshot, so it starts `joining` and refuses without
+  a bound, where today it answers. The window is short, and such a
+  node's Raft state is already unusable (no bootstrap, no join).
+
 The readiness tracker sets the key to `established`
 (`Cluster.MarkEstablished`) when R3 holds through T. The write is a
 bbolt transaction with an fsync (`Set`, raft-boltdb
@@ -471,32 +486,25 @@ gate; the tracker goroutine writes the key (§ 4.5). A failed write is
 logged. A node reaching R3 through the 20-second bound does not set
 it; it is `established` already.
 
-**A node that joined through the web UI.** `ResetRaftForJoin` calls
-`newRaftNode` on a new stable store, so the key is `joining` (step 3).
-The node is already `ready` in that process and stays so (§ 2.1), so
-the gate never opens through T and the write above never happens.
-Without more, the key would stay `joining`, and at the next start with
-no quorum or no reachable leader the node would refuse without a bound,
-against FS-DnsStartupWholeClusterRestart and
-FS-DnsStartupMissingListDoesNotBlockForever. The tracker therefore
-registers `Cluster.OnRaftReset(fn)`, and after each reset it runs a
-join loop in its own goroutine: it fetches T as at the start (once per
-second, 3-second timeout, until one call succeeds), then checks
-`AppliedThrough(T)` once per second, and calls `MarkEstablished` once
-it holds. The loop does not touch the gate and does not read R2 or R4:
-those only decide when the node starts answering, which it already
-does. It ends after the write or when the process stops. A second
-reset starts it again with T at 0.
+**A node that joins through the web UI.** The join handler calls
+`ResetRaftForJoin` before it sends the join request to the leader
+(e59b69b `internal/api/handlers/cluster.go:310`, then :315-336).
+`ResetRaftForJoin` removes the stable store, the log store and the
+snapshot directory (cluster.go:256-268) and calls `newRaftNode`
+(cluster.go:294) with `ResetForJoin`, so the key is set to
+`established` (step 3). With `joining` instead, a join that the leader
+rejects (wrong or consumed token, 403, :329-333) or that cannot reach
+the leader (:320-323) would leave the node in no Raft configuration,
+with no T to fetch, and at its next start (`hasRaft` true,
+`joinExistingCluster` not run, main.go:181) it would refuse without a
+bound, where today it answers from its standalone store.
 
-Each Raft node created by `newRaftNode` has a generation number
-(`Cluster.RaftGeneration()`, raised by `ResetRaftForJoin`). The tracker
-records the generation when it starts a fetch of T, discards a T whose
-generation is no longer current, and passes the generation to
-`MarkEstablished(gen)`, which writes only when the current Raft node
-still has that generation. Otherwise a T fetched from the node's old
-cluster could be compared with the new Raft node, or a write due before
-a reset could set `established` in the stable store of a node that has
-not joined yet.
+With `established`, the reset node keeps answering from its standalone
+state in that process (§ 2.1). After a restart, it waits up to 20 s for
+a read index from a reachable leader, then answers from its store:
+the standalone state, or the leader's state once its snapshot was
+restored (`fsm.Restore` replaces the whole bbolt file) with the entries
+applied after it. This is the guarantee of every `established` node.
 
 **R3 by start mode.** The tracker (§ 4.5) asks for T once per second
 until one call succeeds, keeps the result as T, and does not ask again.
@@ -504,8 +512,8 @@ until one call succeeds, keeps the result as T, and does not ask again.
 | Start mode | Cases | R3 holds when | Bound |
 |---|---|---|---|
 | bootstrap (`wantBootstrap`) | new single-node cluster | at once | — |
-| `established` | restart, kill, whole-cluster restart of a node that reached R3 through T once, that bootstrapped its cluster, or that ran a previous version and has log entries or a snapshot | T is known and `AppliedThrough(T)`, or 20 s have passed since the process started | 20 s |
-| `joining` | new node, wiped node that rejoins, a joining node restarted before it reached R3 through T, and a node joined from the web UI restarted before its join loop wrote `established` | T is known and `AppliedThrough(T)` | none (OQ-4) |
+| `established` | restart, kill, whole-cluster restart of a node that reached R3 through T once, that bootstrapped its cluster, that was reset for a join from the web UI, or that ran a previous version and has log entries or a snapshot | T is known and `AppliedThrough(T)`, or 20 s have passed since the process started | 20 s |
+| `joining` | new node, wiped node that rejoins, and a joining node restarted before it reached R3 through T | T is known and `AppliedThrough(T)` | none (OQ-4) |
 
 **A joining node restarted before it has joined.** `runDaemon` starts
 `joinExistingCluster` only when `hasRaft` is false (main.go:181), so a
@@ -880,11 +888,9 @@ Before `Boot` they are not bound (§ 9).
   steps 1 to 4).
 * `ResetRaftForJoin`, and `cluster.New` without Raft state:
   `ClearAppliedIndex` before the new Raft node.
-* `Cluster.StartMode()` and `Cluster.MarkEstablished(gen uint64)`: the
+* `Cluster.StartMode()` and `Cluster.MarkEstablished()`: the
   `skoed_start_mode` key of the stable store (§ 2.4).
-  `Cluster.RaftGeneration()`, raised by `ResetRaftForJoin`, and
-  `Cluster.OnRaftReset(fn func())`, called by `ResetRaftForJoin` once
-  the new Raft node is in place.
+  `raftOptions.ResetForJoin`, set by `ResetRaftForJoin` only.
 * `Cluster.ReadIndex`, `Cluster.FetchReadIndex`,
   `Cluster.AppliedThrough`, `Cluster.NotifiedThrough`,
   `Cluster.SubscribersCurrent`, `Cluster.OnApplyDone(fn func())` (sets
@@ -904,21 +910,18 @@ type readinessTracker struct {
     appliedThrough func(uint64) (uint64, bool) // Cluster.AppliedThrough
     notifiedThrough func(uint64) bool   // Cluster.NotifiedThrough
     current        func() bool          // Cluster.SubscribersCurrent
-    generation     func() uint64        // Cluster.RaftGeneration
-    markEstablished func(uint64) error  // Cluster.MarkEstablished
-    markDue        chan uint64          // generation to mark; buffered, 1
+    markEstablished func() error        // Cluster.MarkEstablished
+    markDue        chan struct{}        // write of established due; buffered, 1
     booted         atomic.Bool          // R1, set by dnsWiring.Boot
     engine         func() *filter.Engine // App.GetFilterEng
     gate           *dnsengine.Readiness
     readIndex      atomic.Uint64        // T; 0 until fetched
-    readIndexGen   atomic.Uint64        // generation T was fetched for
     mu             sync.Mutex           // guards firstSeen and the log state
     firstSeen      map[string]time.Time // waited list → first evaluation that saw it
     logf           func(string, ...any)
 }
 func (t *readinessTracker) check()
 func (t *readinessTracker) run(ctx context.Context) // ticker goroutine
-func (t *readinessTracker) afterReset()             // Cluster.OnRaftReset
 func (t *readinessTracker) State() string   // "starting" | "ready"
 ```
 
@@ -927,11 +930,12 @@ updates `firstSeen` from the engine in use (when there is one), then
 evaluates the conditions in the order of § 2.2: R1; R3, which gives
 `a`; R2 against `a` (`notifiedThrough(a)` when R3 holds through T,
 `current()` otherwise); then it reads the engine in use again and
-evaluates R4 on it. On success it calls `gate.SetReady()` and logs
-(§ 5.1); when R3 held through T, it also puts the generation of T in
-`markDue` without waiting (a full channel means the write is already
-due). It never blocks and never writes to disk: it is called from the
-FSM goroutine. It is called:
+evaluates R4 on it. On success, when R3 held through T, it first
+sends to `markDue` without waiting (a full channel means the write is
+already due), then calls `gate.SetReady()` and logs (§ 5.1). Sending
+before `SetReady` means that once `run` sees the gate ready, the
+request is already in the channel. `check` never blocks and never
+writes to disk: it is called from the FSM goroutine. It is called:
 
 * after `notified.Store`, through `Cluster.OnApplyDone` (§ 2.5);
 * at the end of `dnsWiring.Boot` and `Rebuild` (`afterBuild`, after
@@ -944,23 +948,16 @@ FSM goroutine. It is called:
 * every second by `run`, started before `Boot`. While T is 0 and the
   mode is not bootstrap, and no fetch is running, `run` starts one in
   its own goroutine (`fetchReadIndex`, 3-second timeout), which stores
-  the result in `readIndex`, with the generation read when the fetch
-  started in `readIndexGen`, and calls `check`. A T whose generation is
-  no longer `generation()` is discarded and fetched again. `run` itself
+  the result in `readIndex` and calls `check`. `run` itself
   never waits for the fetch: it calls `check` on every tick, so the
   20-second and 60-second bounds are evaluated on time even when the
   leader's barrier is slow.
 
-`run` also receives from `markDue` and calls `markEstablished(gen)`
+`run` also receives from `markDue` and calls `markEstablished()`
 there, on the tracker goroutine and not on the FSM goroutine (a failed
-write is logged). It stops once the node is ready and no write is due.
-
-`afterReset`, registered with `Cluster.OnRaftReset`, starts the join
-loop of § 2.4 in its own goroutine, after cancelling the loop of an
-earlier reset: T and its generation are fetched as above, then
-`appliedThrough(T)` is checked once per second, and
-`markEstablished(gen)` is called on that goroutine once it holds. The
-loop never calls `gate.SetReady()`.
+write is logged). Once it sees the gate ready, it receives from
+`markDue` once more without waiting, so a request sent by a `check`
+that opened the gate between two ticks is not lost, then it stops.
 
 The engine is read with `App.GetFilterEng` after R2 holds, so it is
 the engine built for the configuration in the store up to the index R2
@@ -1173,9 +1170,17 @@ not reached, the log entries between `fsm.applied` and T.
   not in the Raft configuration and refuses until an administrator acts
   (OQ-13). A failed write of `established` leaves a ready node
   `joining` at its next start: it then needs a leader once more.
-* **A node joined from the web UI** writes `established` from its join
-  loop once it has applied T (§ 2.4). If it is restarted before that,
-  it starts `joining` and needs a leader once.
+* **A node joining through the web UI** is `established` from its
+  Raft reset on (§ 2.4), whether the leader accepts the join or not.
+  After a restart, it waits up to 20 s for a reachable leader, then
+  answers from its store: the standalone state when the join failed,
+  or the leader's restored snapshot with the entries applied after it.
+  When the join succeeded but the node restarts before the snapshot
+  arrives, it answers after 20 s from its standalone state, as an
+  `established` node with no leader.
+* **A bootstrap node stopped before `BootstrapCluster`**, and **a node
+  killed between the creation of its stable store and the write of the
+  key**: accepted windows, described in § 2.4.
 * **A node joining during a rolling upgrade** that already received
   some entries under the previous version starts `established` and can
   answer after 20 s from a partial store (§ 7.2). Joining a node during
@@ -1312,13 +1317,15 @@ Unit tests in `internal/cluster`, with `raft.NewInmemTransport`:
 * `MarkEstablished` is called on the tracker goroutine, not from
   `check`, when R3 holds through T, and not when R3 holds through the
   bound; a `check` called from a blocked FSM-goroutine stand-in returns
-  while the write is in progress;
-* web UI join: after `ResetRaftForJoin` on a node that is `ready`, the
-  key is `joining`; the join loop fetches T from the new leader and
-  writes `established` once `AppliedThrough(T)` holds, without closing
-  or reopening the gate; a reset before a due write happens leaves the
-  new stable store `joining` (generation check), and a T fetched before
-  a reset is discarded;
+  while the write is in progress; a `check` that opens the gate right
+  before `run` sees it ready still gets its write (`markDue` is sent
+  before `SetReady` and drained once after);
+* web UI join, rejected: a standalone node with a store holding a
+  blocklist entry is reset with `ResetRaftForJoin` and the leader
+  answers 403; the key is `established`; the node is stopped and
+  started again on the same data directory with no reachable leader;
+  it starts `established`, opens the gate at most 20 s after the start,
+  and its engine holds the blocklist of the standalone store;
 * order of evaluation: with a stubbed `fsm`, the test raises `applied`
   from c-1 to c (c the last command at or below T) between the moment
   R2 would read `notified` and the moment R3 reads `applied`, with an
@@ -1549,6 +1556,10 @@ cluster retry its join?** (§ 2.4, § 9)
 (main.go:181), so a node stopped between `cluster.New` and a successful
 `AddVoter` never asks again, today as with this spec. With this spec it
 refuses and logs every 60 s instead of answering from an empty store.
+This concerns the join from the configuration file
+(`bootstrap.token`, `joinExistingCluster`) only: a node joining through
+the web UI is `established` from its Raft reset on (§ 2.4) and answers
+after 20 s.
 * A. No retry: document that such a node must be wiped and given a new
   join token, and name it in the log line.
 * B. Retry the join at start while `skoed_start_mode` is `joining` and
