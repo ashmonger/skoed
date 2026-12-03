@@ -112,7 +112,17 @@ The 5-node run of 2026-11-26 (demos/perf-5node-lxc/REPORT.md):
   it is missing too (FS-DnsStartupAllRulesApplyFromFirstAnswer).
 * **Whole-cluster restart with no leader.** Same as a restart, with no
   end: no node applies the entries after its snapshot until a leader is
-  elected and sends a commit index.
+  elected and sends a commit index. With a leader elected, the cluster
+  still does not recover when its snapshots lack a URL list and the
+  list's URL is unreachable. A copy loaded from disk at start has a zero
+  `writtenAt`, so the one-minute grace of `Cache.Prune`
+  (`internal/blocklistcache/cache.go:345`) does not protect it. The
+  first sync pass (`internal/blocklistsync/worker.go:147`) runs on the
+  configuration of the restored snapshot, finds no such list in it, and
+  deletes the copy. Every node deletes its copy of "ads" that way, the
+  leader answers 404 to the copy requests of the followers, and the
+  list server answers 503, so no node gets the list back once the
+  entries are applied.
 
 ### 1.4 Why "caught up" is not a readiness signal
 
@@ -344,6 +354,18 @@ store does not hold (they came in the snapshot), or an empty store, so
 the start-time restore stays on (branch 5 or 3) and the node starts from
 the snapshot, as today. For a joining node, § 2.4 ("Start mode") also
 applies.
+
+**Copies deleted by the first sync pass.** Every branch that keeps the
+start-time restore (2, 3, and 5 with commands in (I, S]) starts from a
+configuration that can lack a URL list added after the snapshot. The
+first sync pass then deletes the copy of that list on disk, as in the
+whole-cluster restart of § 1.3: `Cache.Prune` keeps only the lists of
+the store, and a copy loaded at start has no `writtenAt` to protect it.
+When the list's URL is unreachable and every node did the same, no node
+can get the list back. This is an implementation constraint on those
+branches, not a new decision: the copies on disk must survive until the
+node has applied the entries after its snapshot, for instance with no
+prune before R3 holds.
 
 **The snapshot copy.** The state a node starts from after a rejoin, and
 `persisted` after a restore, come from the bbolt copy in a snapshot.
@@ -1346,8 +1368,9 @@ send order and checks:
 * the sequence from the reference time (process exit for a stop, kill
   for a kill, start of the process for a rejoin) is
   `(no response)* REFUSED* NXDOMAIN*`. With OQ-3 B, "no response" is
-  sent only while the process is down or before it has read its
-  configuration;
+  allowed only for a query sent while the process is down or before it
+  logs "dns: starting" (§ 5.1), which the test watches for in the
+  process output;
 * no outcome is NOERROR;
 * the first NXDOMAIN is within 30 s of the start (or of the join).
 
@@ -1355,10 +1378,10 @@ send order and checks:
 
 | FSID | Setup | Measurement |
 |---|---|---|
-| FS-DnsStartupRefusesUntilReady | Background; stream to a follower; `StopNode`, then start the process | § 11.1 from the exit |
-| FS-DnsStartupFilteredAfterKill | as above with `KillNode` then `startProcess` (the harness plays the service manager) | § 11.1 from the kill |
+| FS-DnsStartupRefusesUntilReady | Background, with its rules ("ads", the allowlist entry and the local DNS entry) added after the follower's Raft snapshot: 100 custom-rule writes (`commitCustomRuleWrites`), a wait until the follower has a snapshot index above 0, then the rules; the snapshot index is checked above 0 and below the index of the rules before the stop (Raft indexes) and after it (`meta.json`), as for FS-DnsStartupAllRulesApplyFromFirstAnswer. The restarted follower therefore restores a snapshot without them, which is the "Restart or kill" case of § 1.3; with the rules in the snapshot, the follower would hold them at start and the test would not exercise that case. Stream to the follower; `StopNode`, then start the process | § 11.1 from the exit; a query sent before the follower logs "dns: starting" (§ 5.1) may get no response, and the test fails if the line is never logged |
+| FS-DnsStartupFilteredAfterKill | as above, rules after the follower's Raft snapshot included, with `KillNode` then `startProcess` (the harness plays the service manager) | § 11.1 from the kill, as above |
 | FS-DnsStartupFilteredAfterRejoin | `RejoinWiped` on a follower, as in T8; list size per OQ-10 | § 11.1 from the start; first NXDOMAIN within 30 s of the join |
-| FS-DnsStartupAllRulesApplyFromFirstAnswer | allowlist entry and local DNS entry added, the follower converged on them; before the two entries, 100 custom-rule writes (`commitCustomRuleWrites`) and a wait until the follower has a snapshot index above 0; after the two entries and before the stop, the test reads the follower's Raft indexes and fails unless the snapshot index is above 0 and below the index of both entries; after the stop, it reads the snapshot index again from `raft/snapshots/*/meta.json` in the follower's data dir and applies the same check; a fake upstream answers `safe.tracker.example.com` with 203.0.113.20 and records the names it receives; `StopNode`, start | first non-REFUSED answers carry 203.0.113.20 and 192.168.1.10; the fake upstream never sees `nas.home.arpa` |
+| FS-DnsStartupAllRulesApplyFromFirstAnswer | allowlist entry and local DNS entry added, the follower converged on them; before the two entries, 100 custom-rule writes (`commitCustomRuleWrites`) and a wait until the follower has a snapshot index above 0; after the two entries and before the stop, the test reads the follower's Raft indexes and fails unless the snapshot index is above 0 and below the index of both entries; after the stop, it reads the snapshot index again from `raft/snapshots/*/meta.json` in the follower's data dir and applies the same check; a fake upstream answers `safe.tracker.example.com` with 203.0.113.20 and records the names it receives; `StopNode`, start | first non-REFUSED answers carry 203.0.113.20 and 192.168.1.10; the fake upstream receives no query for `nas.home.arpa` after the stop (the count is read just before `StopNode`, since the convergence checks query it before) |
 | FS-DnsStartupMissingListDoesNotBlockForever | "extra" created while every node is up, the follower converged on it; the follower is stopped, its `blocklists/extra.list` removed, the two other nodes stopped, the list server answers 503; the follower is started alone | ready within 90 s; NXDOMAIN for `tracker.example.com`; `content_status: "missing"` for "extra"; `dns_state: "ready"` for the follower's entry |
 | FS-DnsStartupWholeClusterRestart | list server answers 503; 100 custom-rule writes and a wait until every node has a snapshot index above 0, then "ads" is created; each node's snapshot index is checked above 0 and below the index of "ads" before the kill (Raft indexes) and after it (`meta.json`), as above; streams to each node; runs of OQ-11 | § 11.1 on each node; NXDOMAIN within 30 s on each |
 | FS-DnsStartupStateVisible | setup of FS-DnsStartupMissingListDoesNotBlockForever, with the stream | at 10 s after the start: `dns_state: "starting"` on the follower's entry and REFUSED on the stream; once the stream gets NXDOMAIN, `dns_state: "ready"` within 5 s; the "dns: ready" line is in the log |

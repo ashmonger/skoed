@@ -87,13 +87,10 @@ const (
 	// rdStateReadyWithin is the bound on the change to "ready" once the
 	// node answers NXDOMAIN (FS-DnsStartupStateVisible).
 	rdStateReadyWithin = 5 * time.Second
-	// rdStartGrace is how long after the start of the process a query may
-	// still get no response. The plain listeners are bound right after
-	// the node configuration is read (TS § 4.2, decision OQ-3 B), so a
-	// running process gets a response to every query sent later than
-	// that; 500 ms covers the start of the process and the read of its
-	// configuration on a loaded runner.
-	rdStartGrace = 500 * time.Millisecond
+	// rdStartingLine is logged when the plain listeners are bound (TS
+	// § 5.1). Once it is logged, every query gets a response (TS § 4.2,
+	// decision OQ-3 B); a query sent before it may get none.
+	rdStartingLine = "dns: starting"
 	// rdAfterNXDOMAIN is how long the stream keeps running once the node
 	// answers NXDOMAIN, to check that only NXDOMAIN follows.
 	rdAfterNXDOMAIN = 3 * time.Second
@@ -567,6 +564,20 @@ func (w *rdOutputWatch) end() time.Time {
 	return w.seen
 }
 
+// rdCheckStartingLine fails the test unless n logged rdStartingLine;
+// seen is when the line was first seen (zero if never). It is called
+// after rdCheckSequence, so that the checks on the answers come first:
+// without the line, rdCheckSequence allows no response at any time before
+// the first NXDOMAIN.
+func rdCheckStartingLine(t *testing.T, n *ClusterNode, seen, start time.Time) {
+	t.Helper()
+	if seen.IsZero() {
+		t.Errorf("node %s did not log %q; the queries sent after its plain listeners were bound cannot be told apart", n.NodeID, rdStartingLine)
+		return
+	}
+	t.Logf("node %s logged %q %s after the start of the process", n.NodeID, rdStartingLine, rdSeconds(seen.Sub(start)))
+}
+
 // rdSnapshotIndexOnDisk returns the highest index of the complete Raft
 // snapshots in n's data directory, from their meta.json files (0 when
 // there is none). hashicorp/raft keeps them under
@@ -709,12 +720,14 @@ func rdRestartFollower(t *testing.T, kill bool) {
 	rdCheckSnapshotBefore(t, f, rdSnapshotIndexOnDisk(t, f), mark, "raft snapshots meta.json")
 	start := time.Now()
 	b.startProcess(t, f)
+	startingLine := rdWatchOutput(t, f, rdStartingLine)
 
 	if nx := rdWaitRcode(f.DNSAddr, rdTracker, dns.RcodeNameError, start.Add(rdReadyBound)); !nx.IsZero() {
 		time.Sleep(rdAfterNXDOMAIN)
 	}
 	outs := s.stop(t)
 	checkStillRunning(t, f)
+	bound := startingLine.end()
 	rdLogTimeline(t, f.NodeID, rdSince(outs, "", from), start)
 	ref := "exit"
 	if kill {
@@ -725,10 +738,11 @@ func rdRestartFollower(t *testing.T, kill bool) {
 		node:            f.NodeID,
 		from:            from,
 		start:           start,
-		noResponseUntil: start.Add(rdStartGrace),
+		noResponseUntil: bound,
 		nxBase:          start,
 		nxBaseName:      "the start",
 	})
+	rdCheckStartingLine(t, f, bound, start)
 }
 
 // @fsid:FS-DnsStartupRefusesUntilReady
@@ -737,8 +751,8 @@ func rdRestartFollower(t *testing.T, kill bool) {
 // snapshot (rdRestartFollower). A query for "tracker.example.com" goes to
 // the follower every 50 ms. The follower is stopped with SIGTERM and
 // started again. From its exit, the
-// outcomes are queries with no response (only for queries sent before
-// rdStartGrace after the start), then REFUSED, then only NXDOMAIN; no
+// outcomes are queries with no response (only for queries sent before the
+// follower logs "dns: starting"), then REFUSED, then only NXDOMAIN; no
 // NOERROR; the first NXDOMAIN within 30 s of the start.
 func TestDnsStartupRefusesUntilReady(t *testing.T) {
 	t.Parallel()
@@ -825,7 +839,8 @@ func TestDnsStartupFilteredAfterRejoin(t *testing.T) {
 // "nas.home.arpa" go to the follower every 50 ms each; it is stopped and
 // started again. From its exit, the first response other than REFUSED for
 // each name holds its address (203.0.113.20, 192.168.1.10), within 30 s of
-// the start, and the upstream never receives "nas.home.arpa".
+// the start, and the upstream receives no query for "nas.home.arpa" after
+// the stop.
 func TestDnsStartupAllRulesApplyFromFirstAnswer(t *testing.T) {
 	t.Parallel()
 	b := rdStartCluster(t, rdBackgroundDomains)
@@ -851,6 +866,9 @@ func TestDnsStartupAllRulesApplyFromFirstAnswer(t *testing.T) {
 
 	s := rdStartStream(t, f.DNSAddr, rdSafe, rdNAS)
 	time.Sleep(time.Second)
+	// checkRules sent "nas.home.arpa" before the stop; only the queries
+	// after it count.
+	nasBefore := b.upstream.count(rdNAS)
 	from := b.StopNode(t, i)
 	rdCheckSnapshotBefore(t, f, rdSnapshotIndexOnDisk(t, f), mark, "raft snapshots meta.json")
 	start := time.Now()
@@ -877,8 +895,8 @@ func TestDnsStartupAllRulesApplyFromFirstAnswer(t *testing.T) {
 				f.NodeID, want.name, rdSeconds(o.Sent.Sub(start)), rdReadyBound)
 		}
 	}
-	if n := b.upstream.count(rdNAS); n > 0 {
-		t.Errorf("the upstream resolver received %d queries for %s; want none", n, rdNAS)
+	if n := b.upstream.count(rdNAS) - nasBefore; n > 0 {
+		t.Errorf("the upstream resolver received %d queries for %s after the stop; want none", n, rdNAS)
 	}
 }
 
@@ -1001,9 +1019,11 @@ func rdWholeClusterRestart(t *testing.T, startAll bool) {
 		rdCheckSnapshotBefore(t, n, rdSnapshotIndexOnDisk(t, n), marks[n], "raft snapshots meta.json")
 	}
 	starts := map[*ClusterNode]time.Time{}
+	startingLines := map[*ClusterNode]*rdOutputWatch{}
 	for _, n := range started {
 		starts[n] = time.Now()
 		b.startProcess(t, n)
+		startingLines[n] = rdWatchOutput(t, n, rdStartingLine)
 	}
 
 	for _, n := range started {
@@ -1013,15 +1033,17 @@ func rdWholeClusterRestart(t *testing.T, startAll bool) {
 	for _, n := range started {
 		outs := streams[n].stop(t)
 		checkStillRunning(t, n)
+		bound := startingLines[n].end()
 		rdLogTimeline(t, n.NodeID, rdSince(outs, "", killed[n]), starts[n])
 		rdCheckSequence(t, outs, rdSequence{
 			node:            n.NodeID,
 			from:            killed[n],
 			start:           starts[n],
-			noResponseUntil: starts[n].Add(rdStartGrace),
+			noResponseUntil: bound,
 			nxBase:          starts[n],
 			nxBaseName:      "its start",
 		})
+		rdCheckStartingLine(t, n, bound, starts[n])
 	}
 }
 
