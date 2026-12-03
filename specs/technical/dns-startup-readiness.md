@@ -12,8 +12,8 @@ x-fsid-links:
 
 # TS-DnsStartupReadiness — refusing DNS queries until a node has loaded its lists
 
-Status: draft, awaiting UoR validation (revision 2, after the review of
-the first draft).
+Status: draft, awaiting UoR validation (revision 4, after the review of
+the third draft).
 
 Functional spec: `specs/functional/dns-startup-readiness.feature`
 (validated 2026-12-03). Target release: to be set by the UoR. Open
@@ -184,6 +184,29 @@ The node moves to `ready` when all of these hold at one evaluation
 * **R4 — every list that can be loaded is loaded**, or its wait has
   ended (§ 2.6).
 
+**Order of evaluation.** `check` (§ 4.5) runs on the ticker goroutine,
+from `afterBuild` and from `OnFilterRebuilt` while the FSM goroutine
+keeps applying entries, so the conditions are read at different
+moments. It reads them in this order: R1; then R3, which returns the
+value `a` of `fsm.applied` it used (§ 2.4); then R2 against `a`; then
+the engine in use, for R4. Reading R2 before R3 would let the gate open
+with an engine one command behind: R2 reads `notified` = `applied` =
+c-1; the FSM raises `applied` to c, the last command at or below T, and
+starts an `onApply` that rebuilds the engine for seconds; R3 then reads
+`applied` = c and holds. With R3 first:
+
+* when R3 holds through T, R2 is `notified ≥ a`
+  (`Cluster.NotifiedThrough(a)`, § 2.5): every entry up to `a` has gone
+  through `onApply`, and (a, T] holds no command, so the engine and the
+  handler in use reflect every command up to T, whatever the FSM does
+  after `a` was read;
+* when R3 holds through the 20-second bound, or at once (bootstrap),
+  there is no T, and R2 is `SubscribersCurrent()` (§ 2.5): no apply was
+  in progress when `notified` was read.
+
+The engine is read after R2, so it is the engine built for `a` (or for
+the entry R2 saw) or for a later entry, never an earlier one.
+
 Every evaluation also records, whatever R1, R2 and R3 are, the lists
 that R4 waits for and the time each was first seen (§ 2.6), so the
 60-second wait of a list starts when the node first sees it missing,
@@ -211,10 +234,19 @@ start and records in it which entry it reflects:
   term uint64)` writes `applied_index` and `applied_term` (8 bytes
   each, big endian) in `bucketMeta`, in the same bbolt transaction as
   the command. When the command fails, its transaction is rolled back
-  and a second, separate transaction writes the two keys alone. A crash
-  between the two leaves the failed command to be applied again at the
-  next start, where it fails the same way, since every command reads
-  only its payload and the store.
+  and a second, separate transaction writes the two keys alone, so the
+  entry is not applied again on this node. A command that fails because
+  of its payload and the store fails the same way whenever it is
+  applied, so not applying it again changes nothing. A command that
+  fails because of the environment does not: `applyCertRotation` and
+  `applyRotateNodeCert` write certificate files from inside the
+  transaction (store.go:1614-1640, 1646-1673), so a disk error can leave
+  the CA file new and the leaf old while the transaction is rolled back,
+  and the second transaction still moves `applied_index` past the entry.
+  That entry is then never applied again on this node, where today a
+  restart applies again every entry after the snapshot (§ 9). A crash
+  between the two transactions leaves the failed command to be applied
+  again at the next start.
 * **Skip what the store already holds.** `fsm` keeps the stored index
   in memory (`persisted atomic.Uint64`). `fsm.Apply` of an entry whose
   index is at or below `persisted` does not touch the store and does
@@ -235,9 +267,16 @@ start and records in it which entry it reflects:
   3. Raft state, and the history check fails: the restore stays on, as
      today. The check passes when the entry at I is in the log store
      with term `applied_term`, or when I = S and the snapshot's term is
-     `applied_term`; otherwise the store does not belong to this Raft
-     history (a `skoed.db` restored from a backup under an existing
-     Raft directory) or cannot be checked (entry I compacted).
+     `applied_term`; otherwise it fails: the store cannot be checked
+     (entry I compacted), or it comes from another Raft history and the
+     terms differ. The check does not detect every `skoed.db` from
+     another Raft history: a new cluster starts at term 1 and a quiet
+     cluster stays at a low term, so two histories can have the same
+     term at I. The documented procedures do not produce such a file:
+     the restore of `docs/src/operations/backup-restore.md` replaces the
+     whole data directory, Raft directory included, with a cold backup,
+     and a hot backup is a `skoed.db` taken from a node of the node's
+     own cluster. OQ-14 asks whether a per-history ID is added.
   4. Raft state, history check passed, I ≥ S: the restore is skipped
      (`cfg.NoSnapshotRestoreOnStart = true`), and `applied`, `notified`
      and `persisted` start at I.
@@ -348,7 +387,9 @@ Peers reach it with `GET /api/v1/cluster/_internal/read-index`
   with a 3-second timeout. With no known leader or no cluster secret
   yet, it returns an error without a request.
 
-**Applied through an index.** `Cluster.AppliedThrough(t)` is true when:
+**Applied through an index.** `Cluster.AppliedThrough(t) (a uint64,
+ok bool)` reads `fsm.applied` once, returns it as `a` (§ 2.2, order of
+evaluation), and `ok` is true when:
 
 1. `raft.CommitIndex() >= t`. hashicorp/raft sets a follower's commit
    index to `min(LeaderCommitIndex, getLastIndex())` (raft.go:1591),
@@ -364,33 +405,98 @@ Peers reach it with `GET /api/v1/cluster/_internal/read-index`
    on the leader, so by Leader Completeness the entries up to `t` are
    the cluster's committed entries;
 2. `raft.AppliedIndex() >= t` (entries sent to the FSM goroutine);
-3. no entry of type `LogCommand` in `(fsm.applied, t]` (the FSM sees
-   only commands; the same scan as e59b69b raft.go:324-329, bounded by
-   `t` instead of the commit index).
+3. no entry of type `LogCommand` in `(a, t]` (the FSM sees only
+   commands; the same scan as e59b69b raft.go:324-329, bounded by `t`
+   instead of the commit index).
 
-**Start mode.** `hasRaft` (`raftStateExists`, main.go:139, 986-1001) is
-true as soon as `raft-log.bolt` or `raft-stable.bolt` is not empty, and
-raft-boltdb creates them in `cluster.New`, before the join starts. A
-joining node killed before it has the cluster's state (OOM kill as in
-Findings 2, service restart, crash during the snapshot transfer) would
-then start "with Raft state" and answer after 20 s from an empty or
-partial store. The mode is therefore read from a node-local key,
-`skoed_start_mode`, in the Raft stable store (`raft-stable.bolt`,
-through the `StableStore` `Get`/`Set` of raft-boltdb). This store is
-not replicated and not part of a snapshot, and it is removed with the
-Raft state by `ResetRaftForJoin` and by a wiped data directory. In
-`cluster.New`:
+**Start mode.** `hasRaft` (`raftStateExists`, main.go:139, 993-1002) is
+true as soon as `raft-log.bolt` or `raft-stable.bolt` is not empty.
+`newRaftNode` creates both (raft.go:106-113) before it binds the Raft
+transport (raft.go:139-141) and calls `NewRaft` (raft.go:169), and the
+files are not empty once created: bbolt writes its first pages when it
+creates a file, and raft-boltdb then adds its buckets
+(`raftboltdb.New` and `initialize`, raft-boltdb bolt_store.go:80-104,
+107-123). A joining node that stops after that point and before it has
+the cluster's state starts again "with Raft state": an OOM kill as in
+Findings 2, a service restart, a crash during the snapshot transfer, or
+a Raft address still not assigned after the 60 s of `bindwait.Retry`
+(bindwait.go:28-31), which makes `cluster.New` fail and `runDaemon` end
+with `log.Fatalf` (main.go:172-174). At the next start,
+`joinExistingCluster` is not run again (main.go:181), and with `hasRaft`
+alone the node would answer after 20 s from an empty or partial store.
 
-* key absent and `hasRaft` false: the key is set to `joining`
-  (`wantBootstrap`: `established` at once);
-* key absent and `hasRaft` true: a node that ran a previous version;
-  the key is set to `established`;
-* key present: its value is the mode.
+The mode is therefore a node-local key, `skoed_start_mode`, in the
+Raft stable store (`raft-stable.bolt`, through the `StableStore`
+`Get`/`Set` of raft-boltdb). This store is not replicated and not part
+of a snapshot, and it is removed with the Raft state by
+`ResetRaftForJoin` (cluster.go:256-268) and by a wiped data directory.
+`newRaftNode` sets the key before the node can receive an entry or a
+snapshot, in this order:
 
-The readiness check sets the key to `established` when R3 holds
-through T, before it opens the gate (a failed write is logged and the
-gate still opens). A node reaching R3 through the 20-second bound does
-not set it; it is `established` already.
+1. open the stable store (before the log store, the reverse of
+   raft.go:106-113) and read the key;
+2. open the log store and the snapshot store. Opening the log store
+   creates its buckets and no entry;
+3. when the key is absent, set it:
+   * `opts.Bootstrap` (`wantBootstrap`): `established`;
+   * the log store has entries (`LastIndex() > 0`, raft-boltdb
+     bolt_store.go:151) or a snapshot exists (`snaps.List()` not empty,
+     hashicorp/raft file_snapshot.go:226): `established`. This is a
+     node that ran a previous version and took part in a cluster: it
+     holds at least the configuration entry of its bootstrap or join,
+     or a snapshot that holds it;
+   * otherwise: `joining`. This covers a new node, a wiped node, a node
+     joining from the web UI (`ResetRaftForJoin` removes the stable
+     store, the log store and the snapshot directory, cluster.go:256-268,
+     then calls `newRaftNode`, cluster.go:294), and a node stopped after
+     its Raft files were created and before it received an entry or a
+     snapshot, on this version or on a previous one (§ 7.2).
+
+   A failed write of the key makes `newRaftNode` fail, as a failed
+   open of a store does;
+4. bind the Raft transport (`bindwait.Retry`, or the TLS stream layer
+   created by the caller) and call `NewRaft`.
+
+Entries and snapshots reach the node only after step 4, so a node
+stopped at any point either has no entry, no snapshot and the key
+`joining` or absent (it starts `joining`), or has the key. A key
+present is the mode, whatever the log store holds.
+
+The readiness tracker sets the key to `established`
+(`Cluster.MarkEstablished`) when R3 holds through T. The write is a
+bbolt transaction with an fsync (`Set`, raft-boltdb
+bolt_store.go:260-273), and `check` can run on the FSM goroutine
+(§ 4.5), so `check` only records that the write is due and opens the
+gate; the tracker goroutine writes the key (§ 4.5). A failed write is
+logged. A node reaching R3 through the 20-second bound does not set
+it; it is `established` already.
+
+**A node that joined through the web UI.** `ResetRaftForJoin` calls
+`newRaftNode` on a new stable store, so the key is `joining` (step 3).
+The node is already `ready` in that process and stays so (§ 2.1), so
+the gate never opens through T and the write above never happens.
+Without more, the key would stay `joining`, and at the next start with
+no quorum or no reachable leader the node would refuse without a bound,
+against FS-DnsStartupWholeClusterRestart and
+FS-DnsStartupMissingListDoesNotBlockForever. The tracker therefore
+registers `Cluster.OnRaftReset(fn)`, and after each reset it runs a
+join loop in its own goroutine: it fetches T as at the start (once per
+second, 3-second timeout, until one call succeeds), then checks
+`AppliedThrough(T)` once per second, and calls `MarkEstablished` once
+it holds. The loop does not touch the gate and does not read R2 or R4:
+those only decide when the node starts answering, which it already
+does. It ends after the write or when the process stops. A second
+reset starts it again with T at 0.
+
+Each Raft node created by `newRaftNode` has a generation number
+(`Cluster.RaftGeneration()`, raised by `ResetRaftForJoin`). The tracker
+records the generation when it starts a fetch of T, discards a T whose
+generation is no longer current, and passes the generation to
+`MarkEstablished(gen)`, which writes only when the current Raft node
+still has that generation. Otherwise a T fetched from the node's old
+cluster could be compared with the new Raft node, or a write due before
+a reset could set `established` in the stable store of a node that has
+not joined yet.
 
 **R3 by start mode.** The tracker (§ 4.5) asks for T once per second
 until one call succeeds, keeps the result as T, and does not ask again.
@@ -398,16 +504,11 @@ until one call succeeds, keeps the result as T, and does not ask again.
 | Start mode | Cases | R3 holds when | Bound |
 |---|---|---|---|
 | bootstrap (`wantBootstrap`) | new single-node cluster | at once | — |
-| `established` | restart, kill, whole-cluster restart of a node that reached R3 through T once | T is known and `AppliedThrough(T)`, or 20 s have passed since the process started | 20 s |
-| `joining` | new node, wiped node that rejoins, and a joining node restarted before it reached R3 through T | T is known and `AppliedThrough(T)` | none (OQ-4) |
-
-A node that joined through the web UI keeps the key that
-`ResetRaftForJoin` leaves (`joining`, set when the new stable store is
-opened): it is ready already in that process (non-goal), and at its
-next start it waits for T once without a bound.
+| `established` | restart, kill, whole-cluster restart of a node that reached R3 through T once, that bootstrapped its cluster, or that ran a previous version and has log entries or a snapshot | T is known and `AppliedThrough(T)`, or 20 s have passed since the process started | 20 s |
+| `joining` | new node, wiped node that rejoins, a joining node restarted before it reached R3 through T, and a node joined from the web UI restarted before its join loop wrote `established` | T is known and `AppliedThrough(T)` | none (OQ-4) |
 
 **A joining node restarted before it has joined.** `runDaemon` starts
-`joinExistingCluster` only when `hasRaft` is false (main.go:180), so a
+`joinExistingCluster` only when `hasRaft` is false (main.go:181), so a
 restarted joining node does not send its join request again. This is
 the behavior today, and the marker does not change it:
 
@@ -454,7 +555,7 @@ the 30-second bound of the functional spec.
 **A `joining` node may have nothing, or a partial state, to answer
 with** until it has applied T, so it waits for R3 without a bound. If its
 join request fails, `joinExistingCluster` ends the process with
-`log.Fatalf`, as today (main.go:180-186). The case of a node admitted by
+`log.Fatalf`, as today (main.go:181-187). The case of a node admitted by
 the leader that then loses it is OQ-4.
 
 **Cost.** One barrier entry in the Raft log per starting node (plus one
@@ -499,10 +600,12 @@ notified atomic.Uint64
 current Raft node's `fsm`, and returns whether they are equal. For one
 `fsm`, both only grow, and `applied` is never below `notified`;
 equal values mean that no apply was in progress when `notified` was
-read. `App` is one of the subscribers; its `onApply` rebuilds the
-engine (`rebuildFilterIfChanged`) and calls `dnsWiring.Rebuild` before
-it returns (app.go:587-615), so R2 means the engine and the handler in
-use reflect the store.
+read. `Cluster.NotifiedThrough(a)` returns whether `notified ≥ a`, for
+the `a` that `AppliedThrough` returned (§ 2.2, order of evaluation).
+`App` is one of the subscribers; its `onApply` rebuilds the engine
+(`rebuildFilterIfChanged`) and calls `dnsWiring.Rebuild` before it
+returns (app.go:587-615), so R2 means the engine and the handler in use
+reflect the store up to the index R2 checked.
 
 The readiness check runs after `notified.Store` (§ 4.5), through a hook
 of `fsm` (`afterNotify func()`). A check made inside `App.onApply` would
@@ -772,15 +875,20 @@ Before `Boot` they are not bound (§ 9).
   `applied_term` (§ 2.3); `Store.AppliedIndex() (index, term uint64,
   ok bool)` reads them; `Store.ClearAppliedIndex()` deletes them.
 * `fsm`: `persisted`, `notified`, `afterNotify` (§ 2.3, § 2.5).
-* `newRaftNode`: the start-time decision of § 2.3.
+* `newRaftNode`: the start-time decision of § 2.3, and the
+  `skoed_start_mode` key set before the transport is bound (§ 2.4,
+  steps 1 to 4).
 * `ResetRaftForJoin`, and `cluster.New` without Raft state:
   `ClearAppliedIndex` before the new Raft node.
-* `Cluster.StartMode()` and `Cluster.MarkEstablished()`: the
+* `Cluster.StartMode()` and `Cluster.MarkEstablished(gen uint64)`: the
   `skoed_start_mode` key of the stable store (§ 2.4).
+  `Cluster.RaftGeneration()`, raised by `ResetRaftForJoin`, and
+  `Cluster.OnRaftReset(fn func())`, called by `ResetRaftForJoin` once
+  the new Raft node is in place.
 * `Cluster.ReadIndex`, `Cluster.FetchReadIndex`,
-  `Cluster.AppliedThrough`, `Cluster.SubscribersCurrent`,
-  `Cluster.OnApplyDone(fn func())` (sets `afterNotify` on the current
-  and on any later `fsm`).
+  `Cluster.AppliedThrough`, `Cluster.NotifiedThrough`,
+  `Cluster.SubscribersCurrent`, `Cluster.OnApplyDone(fn func())` (sets
+  `afterNotify` on the current and on any later `fsm`).
 * `internal/api`: the handler of
   `GET /api/v1/cluster/_internal/read-index` (§ 2.4, § 6).
 
@@ -793,26 +901,37 @@ type readinessTracker struct {
     start          time.Time            // process start
     mode           startMode            // bootstrap | established | joining (Cluster.StartMode)
     fetchReadIndex func(context.Context) (uint64, error) // Cluster.FetchReadIndex
-    appliedThrough func(uint64) bool    // Cluster.AppliedThrough
+    appliedThrough func(uint64) (uint64, bool) // Cluster.AppliedThrough
+    notifiedThrough func(uint64) bool   // Cluster.NotifiedThrough
     current        func() bool          // Cluster.SubscribersCurrent
+    generation     func() uint64        // Cluster.RaftGeneration
+    markEstablished func(uint64) error  // Cluster.MarkEstablished
+    markDue        chan uint64          // generation to mark; buffered, 1
     booted         atomic.Bool          // R1, set by dnsWiring.Boot
     engine         func() *filter.Engine // App.GetFilterEng
     gate           *dnsengine.Readiness
     readIndex      atomic.Uint64        // T; 0 until fetched
+    readIndexGen   atomic.Uint64        // generation T was fetched for
     mu             sync.Mutex           // guards firstSeen and the log state
     firstSeen      map[string]time.Time // waited list → first evaluation that saw it
     logf           func(string, ...any)
 }
 func (t *readinessTracker) check()
 func (t *readinessTracker) run(ctx context.Context) // ticker goroutine
+func (t *readinessTracker) afterReset()             // Cluster.OnRaftReset
 func (t *readinessTracker) State() string   // "starting" | "ready"
 ```
 
 `check` returns at once when the gate is already ready. Otherwise it
 updates `firstSeen` from the engine in use (when there is one), then
-evaluates R1–R4 (§ 2.2), and on success calls `gate.SetReady()` and
-logs (§ 5.1). It never blocks: it is called from the FSM goroutine.
-It is called:
+evaluates the conditions in the order of § 2.2: R1; R3, which gives
+`a`; R2 against `a` (`notifiedThrough(a)` when R3 holds through T,
+`current()` otherwise); then it reads the engine in use again and
+evaluates R4 on it. On success it calls `gate.SetReady()` and logs
+(§ 5.1); when R3 held through T, it also puts the generation of T in
+`markDue` without waiting (a full channel means the write is already
+due). It never blocks and never writes to disk: it is called from the
+FSM goroutine. It is called:
 
 * after `notified.Store`, through `Cluster.OnApplyDone` (§ 2.5);
 * at the end of `dnsWiring.Boot` and `Rebuild` (`afterBuild`, after
@@ -822,16 +941,30 @@ It is called:
   `rebuildFilterIfChanged` when it built a new engine. When that
   rebuild runs inside `onApply`, R2 is false at that moment and the
   check after `notified.Store` decides;
-* every second by `run`, started before `Boot` and stopped once the
-  node is ready. While T is 0 and the mode is not bootstrap, and no
-  fetch is running, `run` starts one in its own goroutine
-  (`fetchReadIndex`, 3-second timeout), which stores the result in
-  `readIndex` and calls `check`. `run` itself never waits for the
-  fetch: it calls `check` on every tick, so the 20-second and 60-second
-  bounds are evaluated on time even when the leader's barrier is slow.
+* every second by `run`, started before `Boot`. While T is 0 and the
+  mode is not bootstrap, and no fetch is running, `run` starts one in
+  its own goroutine (`fetchReadIndex`, 3-second timeout), which stores
+  the result in `readIndex`, with the generation read when the fetch
+  started in `readIndexGen`, and calls `check`. A T whose generation is
+  no longer `generation()` is discarded and fetched again. `run` itself
+  never waits for the fetch: it calls `check` on every tick, so the
+  20-second and 60-second bounds are evaluated on time even when the
+  leader's barrier is slow.
 
-The engine is read with `App.GetFilterEng`, under R2, so it is the
-engine built for the configuration in the store.
+`run` also receives from `markDue` and calls `markEstablished(gen)`
+there, on the tracker goroutine and not on the FSM goroutine (a failed
+write is logged). It stops once the node is ready and no write is due.
+
+`afterReset`, registered with `Cluster.OnRaftReset`, starts the join
+loop of § 2.4 in its own goroutine, after cancelling the loop of an
+earlier reset: T and its generation are fetched as above, then
+`appliedThrough(T)` is checked once per second, and
+`markEstablished(gen)` is called on that goroutine once it holds. The
+loop never calls `gate.SetReady()`.
+
+The engine is read with `App.GetFilterEng` after R2 holds, so it is
+the engine built for the configuration in the store up to the index R2
+checked, or a later one.
 
 ## 5. Visibility
 
@@ -954,8 +1087,15 @@ only new shared parts.
 * `applied_index`: the first start after the upgrade finds no key, so
   it restores the snapshot as today; the key is written from the first
   apply on. `skoed_start_mode`: the first start after the upgrade finds
-  Raft state and no key, so the node is `established` (§ 2.4). A downgraded node ignores the key and restores its snapshot
-  as today. A snapshot taken by an upgraded node carries the key; a
+  no key, so the node is `established` when its log store has entries
+  or a snapshot exists, and `joining` otherwise (§ 2.4, step 3). A node
+  that was joining under the previous version when it was stopped for
+  the upgrade is `joining` if it had received no entry and no snapshot
+  yet, and `established` if it had received some: it then answers after
+  the 20-second bound from what it has, which can be a partial store
+  when no leader gives it T. Joining a node during a rolling upgrade is
+  not expected. A downgraded node ignores the key and restores its
+  snapshot as today. A snapshot taken by an upgraded node carries the key; a
   node of the previous version that restores it ignores it.
 * The status read on an upgraded node shows `dns_state` for itself and
   for upgraded peers, and no `dns_state` for peers on the previous
@@ -1021,15 +1161,35 @@ not reached, the log entries between `fsm.applied` and T.
   a leader is reachable. No wait.
 * **A joining node admitted by the leader that loses it** before it has
   applied T refuses until a leader is reachable again (OQ-4).
-* **A joining node restarted before it reached T** (OOM kill, service
-  restart, crash during the snapshot transfer). It has Raft files on
-  disk but its `skoed_start_mode` is still `joining`, so it waits for T
-  without a bound instead of answering from an empty or partial store
-  after 20 s (§ 2.4). If the leader had added it, it catches up and
-  becomes ready; if not, it is not in the Raft configuration and refuses
-  until an administrator acts (OQ-13). A failed write of
-  `established` leaves a ready node `joining` at its next start: it
-  then needs a leader once more.
+* **A joining node stopped before it reached T** (OOM kill, service
+  restart, crash during the snapshot transfer, or a Raft address still
+  not assigned after the 60 s of `bindwait.Retry`, which ends the
+  process with `log.Fatalf`). It has Raft files on disk, but
+  `newRaftNode` set `skoed_start_mode` to `joining` before it bound the
+  transport, or the key is absent with no entry and no snapshot, so the
+  node starts `joining` and waits for T without a bound instead of
+  answering from an empty or partial store after 20 s (§ 2.4). If the
+  leader had added it, it catches up and becomes ready; if not, it is
+  not in the Raft configuration and refuses until an administrator acts
+  (OQ-13). A failed write of `established` leaves a ready node
+  `joining` at its next start: it then needs a leader once more.
+* **A node joined from the web UI** writes `established` from its join
+  loop once it has applied T (§ 2.4). If it is restarted before that,
+  it starts `joining` and needs a leader once.
+* **A node joining during a rolling upgrade** that already received
+  some entries under the previous version starts `established` and can
+  answer after 20 s from a partial store (§ 7.2). Joining a node during
+  a rolling upgrade is not expected.
+* **A command that failed on a disk error is not applied again** on
+  that node (§ 2.3): `applied_index` moves past it. For
+  `CmdCertRotation` and `CmdRotateNodeCert`, which write certificate
+  files during the apply, the files can be left half written (CA file
+  new, leaf old) until the next rotation. Today a restart applies again
+  every entry after the snapshot, which can write them again.
+* **A `skoed.db` from another Raft history** with the same term at its
+  applied index passes the history check of § 2.3, and the node skips
+  the first entries of its own history. The documented backup and
+  restore procedures do not produce such a file (OQ-14).
 * **A crash between a snapshot install and its restore**: the node
   starts from the snapshot, as today (§ 2.3), and R3 then needs the
   leader, or the 20-second bound for an `established` node.
@@ -1133,15 +1293,37 @@ Unit tests in `internal/cluster`, with `raft.NewInmemTransport`:
   Raft sends the skipped entries again;
 * the start-time decision of § 2.3, one case per branch: no Raft state
   with the keys present (keys cleared), keys absent, history check
-  failed (a `skoed.db` from another Raft history), I ≥ S, I < S with
+  failed (a `skoed.db` from another Raft history with a different term
+  at I), I ≥ S, I < S with
   only barriers and configuration entries in (I, S], I < S with a
   command in (I, S], no snapshot; `ResetRaftForJoin` clears the keys;
 * a failed command advances `applied_index` in its own transaction;
-* `skoed_start_mode`: a new node starts `joining`; a node with Raft
-  files and no key (previous version) starts `established`; a joining
-  node stopped after `cluster.New` and before it reached T starts again
-  `joining` (no 20-second bound); `MarkEstablished` is called when R3
-  holds through T and not through the bound;
+* `skoed_start_mode`, set by `newRaftNode`: a new node starts
+  `joining`; a bootstrap node starts `established`; a node with no key
+  and log entries, and one with no key and a snapshot only (previous
+  version), start `established`; a node with no key, Raft files, no
+  entry and no snapshot starts `joining`; the key is in the stable
+  store before the transport is bound (checked with a bind that fails:
+  an address already in use, so `bindwait.Retry` returns at once);
+  after that failed `newRaftNode`, a second `newRaftNode` on the same
+  directory starts `joining`, not `established` (the bind-failure then
+  restart case); a joining node stopped after `cluster.New` and before
+  it reached T starts again `joining` (no 20-second bound);
+* `MarkEstablished` is called on the tracker goroutine, not from
+  `check`, when R3 holds through T, and not when R3 holds through the
+  bound; a `check` called from a blocked FSM-goroutine stand-in returns
+  while the write is in progress;
+* web UI join: after `ResetRaftForJoin` on a node that is `ready`, the
+  key is `joining`; the join loop fetches T from the new leader and
+  writes `established` once `AppliedThrough(T)` holds, without closing
+  or reopening the gate; a reset before a due write happens leaves the
+  new stable store `joining` (generation check), and a T fetched before
+  a reset is discarded;
+* order of evaluation: with a stubbed `fsm`, the test raises `applied`
+  from c-1 to c (c the last command at or below T) between the moment
+  R2 would read `notified` and the moment R3 reads `applied`, with an
+  `onApply` for c that has not returned; `check` does not open the
+  gate, and opens it once `notified` reaches c;
 * `ReadIndex` returns an error after 2 s when the FSM goroutine is busy
   (a blocking `onApply`), and the tracker evaluates the 20-second bound
   during that wait;
@@ -1364,7 +1546,7 @@ skip logic of § 2.3 depends on it.
 **OQ-13 — Does a joining node restarted before it was added to the
 cluster retry its join?** (§ 2.4, § 9)
 `runDaemon` sends the join request only when no Raft file exists
-(main.go:180), so a node stopped between `cluster.New` and a successful
+(main.go:181), so a node stopped between `cluster.New` and a successful
 `AddVoter` never asks again, today as with this spec. With this spec it
 refuses and logs every 60 s instead of answering from an empty store.
 * A. No retry: document that such a node must be wiped and given a new
@@ -1374,8 +1556,28 @@ refuses and logs every 60 s instead of answering from an empty store.
   marks it before `AddVoter`), so the leader's join endpoint would also
   need to accept a node that is already a member with the same ID and
   address, and a rejected join must not end the process
-  (`log.Fatalf`, main.go:180-186) or the service manager restarts it in
+  (`log.Fatalf`, main.go:181-187) or the service manager restarts it in
   a loop.
 
 Recommendation: A in this feature, with B added to `TODO.md` as a
 separate item.
+
+**OQ-14 — Does the store record which Raft history it belongs to?**
+(§ 2.3, § 9)
+The history check compares the term of the entry at `applied_index`
+with `applied_term`. Two histories can have the same term at that
+index (a new cluster starts at term 1, a quiet cluster stays at a low
+term), so a `skoed.db` from another history placed under an existing
+Raft directory can pass it, and the node then skips the first entries
+of its own history.
+* A. No ID: document in `docs/src/operations/backup-restore.md` that a
+  `skoed.db` is restored only with the Raft directory it was taken
+  with (cold backup), or on a node that then joins with a new token
+  (no Raft state, § 2.3 branch 1). The documented procedures already
+  do one or the other.
+* B. A random history ID, written in the stable store when a node
+  bootstraps a cluster or joins one, replicated to the store by a
+  command, and compared with the store's copy at start. A new command
+  and a change to the join and bootstrap paths.
+
+Recommendation: A.
