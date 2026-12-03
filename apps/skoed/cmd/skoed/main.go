@@ -385,6 +385,7 @@ func runDaemon(cfgPath string) {
 		}
 	}
 	dnsDeps.rebuildPlain = dnsServer.Rebuild
+	dnsDeps.shutdownPlain = dnsServer.Shutdown
 	if port := node.Node.DNS.Listen.DNSCryptPort; port > 0 {
 		dnsDeps.startDNSCrypt = func(h *dnsengine.Handler) (dnsListener, error) {
 			return startDNSCrypt(c, h, port)
@@ -813,7 +814,6 @@ func runDaemon(cfgPath string) {
 			log.Printf("peer api shutdown: %v", err)
 		}
 	}
-	dnsServer.Shutdown()
 	dnsDeps.Shutdown()
 	if acmeMgr != nil {
 		acmeMgr.Shutdown()

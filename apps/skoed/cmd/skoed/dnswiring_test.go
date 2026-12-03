@@ -246,6 +246,37 @@ func TestDNSWiringBootError(t *testing.T) {
 	}
 }
 
+// TestDNSWiringShutdownStopsEveryServer checks that Shutdown stops the
+// plain server with the others, and that a rebuild after it neither
+// builds a handler nor reaches the plain server, so it cannot start a
+// new plain server.
+func TestDNSWiringShutdownStopsEveryServer(t *testing.T) {
+	w, r := newWiringRecorder()
+	var plainStops atomic.Int32
+	w.shutdownPlain = func() { plainStops.Add(1) }
+	enc := &fakeListener{}
+	if err := w.Boot(func(*config.Config, *dnsengine.Handler) (dnsListener, error) {
+		return enc, nil
+	}); err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+
+	w.Shutdown()
+	if n := plainStops.Load(); n != 1 {
+		t.Fatalf("plain server stopped %d times; want 1", n)
+	}
+	if !enc.stopped || !r.dnscrypt.stopped {
+		t.Fatalf("DoH/DoT stopped %v, DNSCrypt stopped %v; want both", enc.stopped, r.dnscrypt.stopped)
+	}
+	builtBefore, _, _ := r.counts()
+	if err := w.Rebuild(&config.Config{}); err != nil {
+		t.Fatalf("rebuild after shutdown: %v", err)
+	}
+	if built, plain, _ := r.counts(); built != builtBefore || plain != 0 {
+		t.Fatalf("rebuild after shutdown: %d handlers built, %d plain rebuilds; want none", built-builtBefore, plain)
+	}
+}
+
 // TestDNSWiringRebuildLeavesConfigUnchanged runs rebuilds with the
 // configuration that `App.onApply` also stores as the current one, while
 // another goroutine reads it, as the API handlers do through `GetCfg`.

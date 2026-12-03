@@ -47,6 +47,8 @@ type dnsWiring struct {
 	// returns nil, nil when no keypair is replicated yet. It is nil when
 	// the node has no DNSCrypt port.
 	startDNSCrypt func(*dnsengine.Handler) (dnsListener, error)
+	// shutdownPlain stops the plain UDP/TCP server.
+	shutdownPlain func()
 
 	cache atomic.Pointer[dnsengine.Cache]
 
@@ -147,12 +149,15 @@ func (w *dnsWiring) Rebuild(cfg *config.Config) error {
 	return w.rebuildPlain(cfg.DNS, handler)
 }
 
-// Shutdown stops the DoH/DoT/DoH3 and DNSCrypt servers. Later rebuilds
-// do nothing.
+// Shutdown stops the plain, DoH/DoT/DoH3 and DNSCrypt servers. Later
+// rebuilds do nothing, so none of them restarts a server.
 func (w *dnsWiring) Shutdown() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.running = false
+	if w.shutdownPlain != nil {
+		w.shutdownPlain()
+	}
 	if w.encrypted != nil {
 		w.encrypted.Shutdown()
 	}
