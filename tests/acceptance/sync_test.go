@@ -13,12 +13,16 @@
 package acceptance
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	bolt "go.etcd.io/bbolt"
 )
 
 // FS-ClusterConfigSyncWriteToLeader
@@ -128,6 +132,115 @@ func TestClusterConfigSyncLocalDns(t *testing.T) {
 		assertRcode(t, msg, dns.RcodeSuccess)
 		assertAnswerA(t, msg, "192.168.1.1")
 	}
+}
+
+// FS-ClusterConfigSyncLocalDns, TS-RaftFsm "Command set": a local DNS
+// write commits a `local_dns.upsert` command holding the one entry, so each
+// write adds about the same few hundred bytes to the Raft log however many
+// entries already exist (decisions/20261203-DirectFixLocalDnsRaftEntrySize.md).
+//
+// The node runs alone. Its Raft indexes are read from
+// GET /api/v1/cluster/status around two batches of writes, and once the node
+// is stopped, the entries of each batch are read from raft-log.bolt. The
+// 2*batch writes and their audit entries stay under the 256 entries kept
+// before a snapshot, so none of them is truncated.
+func TestClusterConfigSyncLocalDnsRaftEntrySize(t *testing.T) {
+	t.Parallel()
+	const (
+		batch = 50
+		// maxBytesPerWrite bounds the Raft log data of one write and its
+		// audit entry.
+		maxBytesPerWrite = 2048
+	)
+	c := startCluster(t, 1)
+	n := c.Leader(t)
+
+	start := lastRaftIndex(t, n)
+	addLocalDNSEntries(t, n, 0, batch)
+	mid := lastRaftIndex(t, n)
+	addLocalDNSEntries(t, n, batch, batch)
+	end := lastRaftIndex(t, n)
+
+	msg := dnsQuery(t, n.DNSAddr, fmt.Sprintf("host-%d.lab", 2*batch-1), dns.TypeA)
+	assertRcode(t, msg, dns.RcodeSuccess)
+
+	c.KillNode(t, 0)
+	for _, r := range []struct {
+		from, to uint64
+		existing string
+	}{
+		{start, mid, fmt.Sprintf("0 to %d", batch-1)},
+		{mid, end, fmt.Sprintf("%d to %d", batch, 2*batch-1)},
+	} {
+		perWrite := raftLogBytes(t, n.DataDir, r.from, r.to) / batch
+		t.Logf("Raft log entries %d..%d: %d bytes per write with %s existing entries", r.from+1, r.to, perWrite, r.existing)
+		if perWrite > maxBytesPerWrite {
+			t.Errorf("with %s existing entries, each local DNS write adds %d bytes to the Raft log, want at most %d",
+				r.existing, perWrite, maxBytesPerWrite)
+		}
+	}
+}
+
+// addLocalDNSEntries adds count local A records host-<from>.lab onward
+// through n.
+func addLocalDNSEntries(t *testing.T, n *ClusterNode, from, count int) {
+	t.Helper()
+	for i := from; i < from+count; i++ {
+		resp := n.apiDo(t, "POST", "/api/v1/local-dns", mustJSON(t, map[string]any{
+			"hostname": fmt.Sprintf("host-%d.lab", i),
+			"type":     "A",
+			"value":    fmt.Sprintf("10.0.%d.%d", i/256, i%256),
+			"ttl":      300,
+		}))
+		resp.Body.Close()
+		if resp.StatusCode != 201 {
+			t.Fatalf("create local DNS entry %d: status %d", i, resp.StatusCode)
+		}
+	}
+}
+
+// lastRaftIndex returns the last Raft log index of n.
+func lastRaftIndex(t *testing.T, n *ClusterNode) uint64 {
+	t.Helper()
+	idx, ok := raftIndexes(t, n)
+	if !ok {
+		t.Fatalf("node %s: raft indexes missing from GET /api/v1/cluster/status", n.NodeID)
+	}
+	return uint64(idx.Last)
+}
+
+// raftLogBytes returns the stored size of the Raft log entries in
+// (from, to] of a stopped node: the values of the raft-boltdb "logs"
+// bucket, keyed by big-endian index.
+func raftLogBytes(t *testing.T, dataDir string, from, to uint64) int {
+	t.Helper()
+	path := filepath.Join(dataDir, raftLogFile)
+	db, err := bolt.Open(path, 0, &bolt.Options{ReadOnly: true, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer db.Close()
+	total := 0
+	err = db.View(func(tx *bolt.Tx) error {
+		logs := tx.Bucket([]byte("logs"))
+		if logs == nil {
+			return fmt.Errorf("no logs bucket")
+		}
+		key := make([]byte, 8)
+		for i := from + 1; i <= to; i++ {
+			binary.BigEndian.PutUint64(key, i)
+			v := logs.Get(key)
+			if v == nil {
+				return fmt.Errorf("entry %d missing", i)
+			}
+			total += len(v)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return total
 }
 
 // FS-ClusterConfigSyncSurvivesFollowerDisconnect
