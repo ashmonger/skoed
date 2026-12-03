@@ -32,6 +32,14 @@ before the fix:
    `main` built the DoH/DoT handler from the startup snapshot, so a
    change applied between that snapshot and the DoH/DoT start was not
    seen by DoH/DoT until the next change.
+6. `rebuildDNS` ran `Defaults()` and `mergeNodeLocal()` on the
+   configuration it got. `App.onApply` and `App.RebuildDNSFromCfg` pass
+   the configuration they store as current, which the API handlers read
+   through `App.GetCfg`, so the rebuild wrote it without `cfgMu` while
+   the handlers read it.
+7. At shutdown, `main` stopped the plain server before the other ones.
+   A rebuild in between still reached `ServerHolder.Rebuild`, which
+   starts a new plain server when the listen configuration changed.
 
 ## Problem
 
@@ -51,7 +59,10 @@ does.
    started every server, and `Boot` builds one handler from a fresh
    snapshot for the plain, DoH/DoT/DoH3 and DNSCrypt servers. The cache
    is read without the lock by the metrics scrape and the cache API, so
-   it is an `atomic.Pointer`, and so is `App.dnsCache`.
+   it is an `atomic.Pointer`, and so is `App.dnsCache`. The rebuild
+   fills the defaults and the node-local settings in a copy of the
+   configuration (`Config.WithDefaults`), and `Shutdown` stops the
+   plain server too, after it stops the rebuilds.
 2. **An atomic pointer for every field.** Removes the data race, but two
    rebuilds can still interleave (the older handler can be installed
    last, or DNSCrypt started twice), and a pre-boot rebuild still needs
@@ -86,17 +97,36 @@ tests of `dnsWiring`.
 
 ## Consequences
 
-* A rebuild no longer races with another rebuild, the boot, the
-  shutdown, the metrics scrape, or the cache API.
+* Two rebuilds, or a rebuild and the boot or the shutdown, no longer
+  overlap. The DNS cache pointer of the wiring and of `App` is read
+  and replaced atomically, so the metrics scrape and the cache API
+  handlers get either the old or the new cache; this does not change
+  how the `Cache` methods themselves are synchronized.
+* A rebuild no longer writes the configuration `App.GetCfg` returns.
+  The API handlers relied on that write: `GET /api/v1/settings` reports
+  the node's own DNS listen port
+  (`TestNodeEnrollmentPreservesNodeLocalSettings`, which failed with
+  the copy alone), and other handlers read defaulted fields. So
+  `App.onApply` now fills the defaults and the
+  node-local settings with the same function, through
+  `App.SetConfigPreparer`, before it stores the configuration under
+  `cfgMu`. The filter engine is now built from that prepared
+  configuration on every apply; before, it got the raw snapshot on the
+  apply and the prepared one on later rebuilds outside an apply.
+* No rebuild can start a plain server after the shutdown.
 * No DNS server starts with a handler built before `main` finished
   wiring. On a joining node with DNSCrypt keys, DNSCrypt starts at boot
   instead of during the Raft replay.
 * A rebuild during the boot waits for the servers to start (the time to
   bind the listeners, and to start the ACME HTTP-01 listener when ACME
   is enabled), and so does the FSM apply goroutine that calls it.
-* The DNS engine, DoH/DoT/DoH3, DNSCrypt, DNS cache, ACME, overload,
-  local DNS and enrollment acceptance tests pass after the fix (93
-  passed, 1 skipped for lack of a Kubernetes cluster).
+* The acceptance tests matching
+  `^(TestDnsQuery|TestDualStack|TestDnssecTransparent|TestDoh|TestDot|TestDnscrypt|TestCache|TestAcme|TestDnsOverload|TestLocalDnsEntry|TestNodeEnrollment|TestNodeRemoval|TestDefaultConfigStartsAndAnswers)`
+  pass after the fix: 93 passed and 1 skipped
+  (`TestAcmeCertRotationRequiresLiveCluster`, which needs a Kubernetes
+  cluster). Besides the DNS engine, DoH/DoT/DoH3, DNSCrypt and DNS
+  cache tests, the regex covers the ACME, overload, local DNS,
+  enrollment and node removal tests.
 * The exception is for this fix only. It does not lift Rule 5 for any
   other work.
 
@@ -108,6 +138,8 @@ None.
 
 * `apps/skoed/cmd/skoed/dnswiring.go` (new) and `main.go` — DNS wiring
   at boot and on rebuild
-* `apps/skoed/internal/api/app.go` — `SetDNSCache`/`GetDNSCache`
+* `apps/skoed/internal/api/app.go` — `SetDNSCache`/`GetDNSCache`,
+  `SetConfigPreparer` and `onApply`
+* `apps/skoed/internal/config/config.go` — `WithDefaults`
 * M1 DNS engine, M4 DoH/DoT, M4.7 DNS cache controls, M8 DNSCrypt
 * `AGENTS.md` Rule 5 — the rule excepted here
