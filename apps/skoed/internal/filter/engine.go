@@ -250,10 +250,20 @@ func ParseStoredDomains(raw []string, format string) []string {
 	return domains
 }
 
+// detectFormat decides the format of a list on its first rule. A UTF-8 byte
+// order mark before the first line is ignored. Blank lines, comments ("#",
+// "!") and Adblock headers ("[Adblock Plus 2.0]") are skipped: a header
+// holds a space, so deciding on it picks hosts.
 func detectFormat(lines []string) string {
-	for _, line := range lines {
+	for i, line := range lines {
+		if i == 0 {
+			line = strings.TrimPrefix(line, "\ufeff")
+		}
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "!") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
 			continue
 		}
 		if strings.HasPrefix(trimmed, "||") {
