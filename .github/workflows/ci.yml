@@ -103,18 +103,27 @@ jobs:
         if: failure()
         run: |
           python3 -c "
-          import json, sys
-          fails = []
+          import json
+          out, failed = {}, []
           with open('/tmp/acc.json') as f:
               for line in f:
                   try:
                       e = json.loads(line)
-                      if e.get('Action') == 'fail' and e.get('Test'):
-                          fails.append(f\"FAIL: {e['Test']} ({e.get('Elapsed',0):.1f}s)\")
                   except Exception:
-                      pass
-          print('\n'.join(fails) if fails else 'no individual test failures found (suite-level error)')
-          " 2>/dev/null || echo "could not parse test output"
+                      continue
+                  t = e.get('Test')
+                  if not t:
+                      continue
+                  if e.get('Action') == 'output':
+                      out.setdefault(t, []).append(e.get('Output', ''))
+                  elif e.get('Action') == 'fail':
+                      failed.append((t, e.get('Elapsed', 0)))
+          if not failed:
+              print('no individual test failures found (suite-level error)')
+          for t, el in failed:
+              print(f'=== FAIL: {t} ({el:.1f}s)')
+              print(''.join(out.get(t, [])[-200:]))
+          " || echo "could not parse test output"
 
   acceptance-overload:
     runs-on: ubuntu-latest
@@ -162,18 +171,27 @@ jobs:
         if: failure()
         run: |
           python3 -c "
-          import json, sys
-          fails = []
+          import json
+          out, failed = {}, []
           with open('/tmp/acc-overload.json') as f:
               for line in f:
                   try:
                       e = json.loads(line)
-                      if e.get('Action') == 'fail' and e.get('Test'):
-                          fails.append(f\"FAIL: {e['Test']} ({e.get('Elapsed',0):.1f}s)\")
                   except Exception:
-                      pass
-          print('\n'.join(fails) if fails else 'no individual test failures found (suite-level error)')
-          " 2>/dev/null || echo "could not parse test output"
+                      continue
+                  t = e.get('Test')
+                  if not t:
+                      continue
+                  if e.get('Action') == 'output':
+                      out.setdefault(t, []).append(e.get('Output', ''))
+                  elif e.get('Action') == 'fail':
+                      failed.append((t, e.get('Elapsed', 0)))
+          if not failed:
+              print('no individual test failures found (suite-level error)')
+          for t, el in failed:
+              print(f'=== FAIL: {t} ({el:.1f}s)')
+              print(''.join(out.get(t, [])[-200:]))
+          " || echo "could not parse test output"
 
   spec-lint:
     runs-on: ubuntu-latest
