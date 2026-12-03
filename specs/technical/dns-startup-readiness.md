@@ -207,23 +207,49 @@ expects in the configuration.
 With the recommended option of OQ-1, skoed keeps its bbolt file at
 start and records in it which entry it reflects:
 
-* **Applied index in the store.** `Store.Apply(raw []byte, index
-  uint64)` writes `applied_index` (8 bytes, big endian) in
-  `bucketMeta`, in the same bbolt transaction as the command. When the
-  command fails, the transaction is rolled back and the key is not
-  advanced; the command fails the same way when it is applied again,
-  since every command reads only its payload and the store.
-* **Skip what the store already holds.** `fsm` keeps the stored value
+* **Applied index in the store.** `Store.Apply(raw []byte, index,
+  term uint64)` writes `applied_index` and `applied_term` (8 bytes
+  each, big endian) in `bucketMeta`, in the same bbolt transaction as
+  the command. When the command fails, its transaction is rolled back
+  and a second, separate transaction writes the two keys alone. A crash
+  between the two leaves the failed command to be applied again at the
+  next start, where it fails the same way, since every command reads
+  only its payload and the store.
+* **Skip what the store already holds.** `fsm` keeps the stored index
   in memory (`persisted atomic.Uint64`). `fsm.Apply` of an entry whose
   index is at or below `persisted` does not touch the store and does
-  not call `onApply`; it stores `applied` and `notified` (§ 2.5) as for
-  any entry.
-* **Decision at start.** `newRaftNode` reads `applied_index` (I) from
-  the open store and the index of the newest snapshot (S) from
-  `snaps.List()`. When I is present and I ≥ S, it sets
-  `cfg.NoSnapshotRestoreOnStart = true` and stores I in `applied`,
-  `notified` and `persisted`. Otherwise (no snapshot, or I absent, or
-  I < S) it leaves the restore on, as today.
+  not call `onApply`.
+* **Decision at start.** `newRaftNode` reads `applied_index` (I) and
+  `applied_term` from the open store, the index (S) and term of the
+  newest snapshot from `snaps.List()`, and the log store. One branch
+  applies:
+  1. No Raft state (`hasRaft` false: new node, wiped Raft directory):
+     the keys are deleted and `persisted` is 0, as in
+     `ResetRaftForJoin`. The bbolt file can outlive its Raft state:
+     the cluster restore of `docs/src/operations/backup-restore.md`
+     ("Cluster restore") re-joins nodes that keep their `skoed.db`, and
+     a hot backup restores `skoed.db` alone. Keeping I there would skip
+     the first I entries of a new Raft history.
+  2. Raft state, keys absent (a store written by a previous version):
+     the restore stays on, as today.
+  3. Raft state, and the history check fails: the restore stays on, as
+     today. The check passes when the entry at I is in the log store
+     with term `applied_term`, or when I = S and the snapshot's term is
+     `applied_term`; otherwise the store does not belong to this Raft
+     history (a `skoed.db` restored from a backup under an existing
+     Raft directory) or cannot be checked (entry I compacted).
+  4. Raft state, history check passed, I ≥ S: the restore is skipped
+     (`cfg.NoSnapshotRestoreOnStart = true`), and `applied`, `notified`
+     and `persisted` start at I.
+  5. Raft state, history check passed, I < S: the restore is skipped
+     when every entry in (I, S] is in the log store and none is a
+     `LogCommand`, with `applied`, `notified` and `persisted` at I;
+     otherwise it stays on. I < S is normal and harmless: the snapshot
+     index is the FSM index of hashicorp/raft, which also counts
+     barriers and configuration entries that the skoed FSM never sees
+     (hashicorp/raft fsm.go:96-117, 218-220).
+  6. No snapshot (S = 0) with Raft state and the history check passed:
+     branch 4.
 * **What Raft does then.** With the option set,
   `tryRestoreSingleSnapshot` returns true without calling the FSM
   (api.go:692-694, config.go:229-233), and `restoreSnapshot` still sets
@@ -271,8 +297,16 @@ and `CaughtUp` stays false.
 
 **Crash between a snapshot install and its restore.** `installSnapshot`
 saves the snapshot (S) before the FSM restores it (raft.go:1928-1944).
-A node killed in between has I < S at the next start, so the start-time
-restore stays on and the node starts from the snapshot, as today.
+A node killed in between has I < S with commands in (I, S] that its log
+store does not hold (they came in the snapshot), or an empty store, so
+the start-time restore stays on (branch 5 or 3) and the node starts from
+the snapshot, as today. For a joining node, § 2.4 ("Start mode") also
+applies.
+
+**The snapshot copy.** The state a node starts from after a rejoin, and
+`persisted` after a restore, come from the bbolt copy in a snapshot.
+That copy is made today without a read transaction while the FSM keeps
+applying (§ 9); OQ-12 decides whether this feature fixes it.
 
 ### 2.4 Leader read index (R3) (OQ-2)
 
@@ -280,16 +314,22 @@ R3 compares what this node has applied with what the leader had
 committed when asked, so a partial state never satisfies it.
 
 **Leader side.** `Cluster.ReadIndex(timeout)` returns an error unless
-the node is the leader. It calls `raft.Barrier(timeout)` (api.go:907-927)
-and waits for it. A barrier is a log entry
-(`LogBarrier`): it commits only once a quorum stores it in the leader's
-current term, which also commits every earlier entry and the leader's
-no-op (commitment.go:100), and its future completes once the leader's
-FSM has processed every earlier entry (raft.go:1366-1369). After the
-barrier, `ReadIndex` returns `CommitIndex()`, which is at least the
-barrier's index and so at least every index committed before the call.
-A deposed leader that does not know it yet cannot commit the barrier,
-and the call fails after `timeout` (2 s).
+the node is the leader. It calls `raft.Barrier(timeout)`
+(api.go:907-927). A barrier is a log entry (`LogBarrier`): it commits
+only once a quorum stores it in the leader's current term, which also
+commits every earlier entry and the leader's no-op (commitment.go:100),
+and its future completes once the leader's FSM goroutine has processed
+every earlier entry (raft.go:1366-1369; hashicorp/raft fsm.go:92-117),
+which can include an engine rebuild of several seconds. The `timeout`
+of `Barrier` bounds only the enqueue on `applyCh` (api.go:913-927), so
+`ReadIndex` waits for `future.Error()` in a goroutine and selects on it
+and on its own 2-second timer: on the timer, it returns an error (the
+503 below) and the goroutine ends when the future completes. A deposed
+leader that does not know it yet cannot commit the barrier; its future
+fails when it steps down (after `LeaderLeaseTimeout`, 500 ms by default)
+or the timer fires first. After the barrier, `ReadIndex` returns
+`CommitIndex()`, which is at least the barrier's index and so at least
+every index committed before the call.
 
 Peers reach it with `GET /api/v1/cluster/_internal/read-index`
 (authenticated by `X-Cluster-Secret`, as
@@ -310,25 +350,75 @@ Peers reach it with `GET /api/v1/cluster/_internal/read-index`
 
 **Applied through an index.** `Cluster.AppliedThrough(t)` is true when:
 
-1. `raft.CommitIndex() >= t`. A follower sets its commit index only from
-   a leader's `LeaderCommitIndex`, in an `AppendEntries` that passed the
-   log consistency check (raft.go:1494-1520, 1589-1592), so its log up
-   to `t` is the leader's and not a stale suffix of an older term;
+1. `raft.CommitIndex() >= t`. hashicorp/raft sets a follower's commit
+   index to `min(LeaderCommitIndex, getLastIndex())` (raft.go:1591),
+   not to the last entry of the request. It still means every entry up
+   to `t` in this node's log came from the current leader: the leader
+   moves `nextIndex` back until the follower accepts a `PrevLogEntry`
+   whose term matches (raft.go:1494-1520), and the follower truncates
+   its log from the first entry whose term differs (`DeleteRange`,
+   raft.go:1525-1546) before it stores the new ones. A request with a
+   commit index and no entries has its `PrevLogEntry` at the leader's
+   last index, which is at or above that commit index, and heartbeats
+   carry no commit index (replication.go:388-395). `t` is committed
+   on the leader, so by Leader Completeness the entries up to `t` are
+   the cluster's committed entries;
 2. `raft.AppliedIndex() >= t` (entries sent to the FSM goroutine);
 3. no entry of type `LogCommand` in `(fsm.applied, t]` (the FSM sees
    only commands; the same scan as e59b69b raft.go:324-329, bounded by
    `t` instead of the commit index).
 
-**R3 by start mode.** The tracker (§ 4.5) calls `FetchReadIndex` once
-per second until one call succeeds, keeps the result as T, and does not
-ask again. The modes are those of `runDaemon`
-(main.go:139-140):
+**Start mode.** `hasRaft` (`raftStateExists`, main.go:139, 986-1001) is
+true as soon as `raft-log.bolt` or `raft-stable.bolt` is not empty, and
+raft-boltdb creates them in `cluster.New`, before the join starts. A
+joining node killed before it has the cluster's state (OOM kill as in
+Findings 2, service restart, crash during the snapshot transfer) would
+then start "with Raft state" and answer after 20 s from an empty or
+partial store. The mode is therefore read from a node-local key,
+`skoed_start_mode`, in the Raft stable store (`raft-stable.bolt`,
+through the `StableStore` `Get`/`Set` of raft-boltdb). This store is
+not replicated and not part of a snapshot, and it is removed with the
+Raft state by `ResetRaftForJoin` and by a wiped data directory. In
+`cluster.New`:
 
-| Start | R3 holds when | Bound |
-|---|---|---|
-| New single-node cluster (`wantBootstrap`) | at once | — |
-| With Raft state on disk (`hasRaft`: restart, kill, whole-cluster restart) | T is known and `AppliedThrough(T)`, or 20 s have passed since the process started | 20 s |
-| Without Raft state, with a join token (new node, wiped node that rejoins) | T is known and `AppliedThrough(T)` | none (OQ-4) |
+* key absent and `hasRaft` false: the key is set to `joining`
+  (`wantBootstrap`: `established` at once);
+* key absent and `hasRaft` true: a node that ran a previous version;
+  the key is set to `established`;
+* key present: its value is the mode.
+
+The readiness check sets the key to `established` when R3 holds
+through T, before it opens the gate (a failed write is logged and the
+gate still opens). A node reaching R3 through the 20-second bound does
+not set it; it is `established` already.
+
+**R3 by start mode.** The tracker (§ 4.5) asks for T once per second
+until one call succeeds, keeps the result as T, and does not ask again.
+
+| Start mode | Cases | R3 holds when | Bound |
+|---|---|---|---|
+| bootstrap (`wantBootstrap`) | new single-node cluster | at once | — |
+| `established` | restart, kill, whole-cluster restart of a node that reached R3 through T once | T is known and `AppliedThrough(T)`, or 20 s have passed since the process started | 20 s |
+| `joining` | new node, wiped node that rejoins, and a joining node restarted before it reached R3 through T | T is known and `AppliedThrough(T)` | none (OQ-4) |
+
+A node that joined through the web UI keeps the key that
+`ResetRaftForJoin` leaves (`joining`, set when the new stable store is
+opened): it is ready already in that process (non-goal), and at its
+next start it waits for T once without a bound.
+
+**A joining node restarted before it has joined.** `runDaemon` starts
+`joinExistingCluster` only when `hasRaft` is false (main.go:180), so a
+restarted joining node does not send its join request again. This is
+the behavior today, and the marker does not change it:
+
+* if the leader had already added it (`AddVoter` returned), the leader
+  keeps replicating to it, it receives the snapshot and the entries,
+  reaches T and becomes ready;
+* if the leader had not added it (killed before or during the join
+  request), it is not in the Raft configuration and no leader contacts
+  it. Today it then answers from an empty store forever; with the
+  marker, it refuses forever and logs every 60 s (§ 5.1). OQ-13 decides
+  whether the join is retried.
 
 **How each case of § 1.4 is closed.**
 
@@ -345,7 +435,7 @@ ask again. The modes are those of `runDaemon`
   commits in the leader's term, which needs a quorum; until then the
   node stays `starting`, or answers after the 20-second bound.
 
-**A node with Raft state does not wait for a leader without a bound.**
+**An `established` node does not wait for a leader without a bound.**
 In a whole-cluster restart with no leader
 (FS-DnsStartupWholeClusterRestart) and on a follower that cannot reach
 the leader (FS-DnsStartupMissingListDoesNotBlockForever), no T is
@@ -354,15 +444,15 @@ fetched; after 20 s the node answers from its local state, which with
 committed but not applied on this node before it stopped, or committed
 while it was down, are missing until a leader is reachable (§ 9).
 
-**A node with Raft state waits for the leader when one is reachable**,
+**An `established` node waits for the leader when one is reachable**,
 so that entries committed while it was down apply from the first answer.
 Fetching T takes one peer API round trip and one barrier once the node
 knows the leader (first `AppendEntries` after the start); 20 s leaves
 time for an election when the stopped node was the leader, and 10 s of
 the 30-second bound of the functional spec.
 
-**A node without Raft state has nothing to answer with** until the
-leader's snapshot is applied, so it waits for R3 without a bound. If its
+**A `joining` node may have nothing, or a partial state, to answer
+with** until it has applied T, so it waits for R3 without a bound. If its
 join request fails, `joinExistingCluster` ends the process with
 `log.Fatalf`, as today (main.go:180-186). The case of a node admitted by
 the leader that then loses it is OQ-4.
@@ -388,11 +478,17 @@ engine for it. A second index in `fsm`:
 notified atomic.Uint64
 ```
 
-* `Apply`: after `onApply` returns, `notified.Store(log.Index)`. When
-  `store.Apply` fails or the entry is skipped (§ 2.3), `onApply` is not
-  called and `notified` is stored at once.
-* `Restore`: after `onApply` returns, `notified.Store` of the snapshot
-  index stored in `applied`.
+* `Apply`: `applied` is raised to `log.Index` before `onApply`, and
+  `notified` after `onApply` returns. When `store.Apply` fails or the
+  entry is skipped (§ 2.3), `onApply` is not called and both are raised
+  at once. "Raised" means stored only when larger (a compare-and-swap
+  loop): when the start-time restore is skipped, both start at I and
+  Raft sends the skipped entries S+1 to I again, which must not lower
+  them.
+* `Restore`: `applied` is set to the snapshot index before `onApply`
+  (as e59b69b), and `notified` to the same value after `onApply`
+  returns. A restore installs a snapshot past the node's own log, so
+  the values do not go down.
 * `newRaftNode` stores the same value in `applied` and `notified`: 0
   before `NewRaft` (as e59b69b does for `applied`, raft.go:119-123), or
   I when the start-time restore is skipped (§ 2.3). A Raft reset for a
@@ -400,8 +496,8 @@ notified atomic.Uint64
   cluster.go:250-300), so both start again together.
 
 `Cluster.SubscribersCurrent()` reads `notified`, then `applied`, of the
-current Raft node's `fsm`, and returns whether they are equal. Between
-two resets, both only grow, and `applied` is never below `notified`;
+current Raft node's `fsm`, and returns whether they are equal. For one
+`fsm`, both only grow, and `applied` is never below `notified`;
 equal values mean that no apply was in progress when `notified` was
 read. `App` is one of the subscribers; its `onApply` rebuilds the
 engine (`rebuildFilterIfChanged`) and calls `dnsWiring.Rebuild` before
@@ -522,12 +618,23 @@ well, one reader per connection (miekg/dns v1.1.73 server.go:561-590).
 `gate.decorateTCP`, a reader whose `ReadTCP`:
 
 1. reads the message with the next reader (which allocates it, so
-   nothing is shared between connections);
+   nothing is shared between connections). `readTCP` returns a message
+   of the length given by the 2-byte prefix, from 0 to 65535 bytes
+   (server.go:686-708);
 2. when the gate is ready, returns it, as today;
-3. otherwise counts the refusal, writes the 2-byte length and
+3. when the message is shorter than the 12-byte header or has QR = 1,
+   returns it, as the UDP reader does (§ 3.1, reader.go:52-56):
+   miekg/dns drops a message whose header it cannot read without a
+   response (`serveDNS`, server.go:628-634), and its default
+   `MsgAcceptFunc` ignores responses. `refuseInPlace` reads the header
+   bytes (`pkt[2]`, `pkt[3]`, `pkt[4:12]`, refused.go:25-27), so a
+   shorter message would panic, and `serveTCPConn` has no `recover`
+   (server.go:561-603): one TCP packet would end a starting node;
+4. otherwise counts the refusal, writes the 2-byte length and
    `msg[:refuseInPlace(msg)]` to the connection, and returns an error,
    so miekg/dns stops reading and closes the connection
-   (server.go:587-590).
+   (server.go:587-590). miekg/dns v1.1.73 logs nothing when `ReadTCP`
+   returns an error.
 
 Closing after one REFUSED bounds the work per connection while
 starting; a client that sends several queries on one connection reopens
@@ -547,6 +654,9 @@ func (h *gatedHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
     if h.gate.Ready() {
         h.next.ServeDNS(w, r)
         return
+    }
+    if r.Response {
+        return // QR=1: never answered, as on UDP and TCP
     }
     h.gate.refused.Add(1)
     buf, err := r.Pack()
@@ -579,7 +689,13 @@ specifies:
 * one question, no OPT; one question, one OPT with DO set; one OPT with
   options; EDNS version 1;
 * QDCOUNT = 0; QDCOUNT = 2;
-* two OPT records; an answer record in the query (ANCOUNT = 1).
+* two OPT records; an answer record in the query (ANCOUNT = 1);
+* QR = 1: no response on the three paths, and nothing counted;
+* runts of 0, 1, 2, 3, 4 and 11 bytes: no response, no panic, nothing
+  counted, on the UDP and TCP readers (for TCP, the 2-byte length
+  prefix announces the runt's length). `gatedHandler` never receives a
+  runt, since the transport cannot unpack it into a `dns.Msg`; the test
+  checks that the DoH and DoT servers drop it before the handler.
 
 ### 3.5 What a refused query records
 
@@ -652,12 +768,15 @@ Before `Boot` they are not bound (§ 9).
 
 ### 4.4 `internal/cluster`
 
-* `Store.Apply(raw, index)` writes `applied_index` (§ 2.3);
-  `Store.AppliedIndex() (uint64, bool)` reads it;
-  `Store.ClearAppliedIndex()` deletes it.
+* `Store.Apply(raw, index, term)` writes `applied_index` and
+  `applied_term` (§ 2.3); `Store.AppliedIndex() (index, term uint64,
+  ok bool)` reads them; `Store.ClearAppliedIndex()` deletes them.
 * `fsm`: `persisted`, `notified`, `afterNotify` (§ 2.3, § 2.5).
 * `newRaftNode`: the start-time decision of § 2.3.
-* `ResetRaftForJoin`: `ClearAppliedIndex` before the new Raft node.
+* `ResetRaftForJoin`, and `cluster.New` without Raft state:
+  `ClearAppliedIndex` before the new Raft node.
+* `Cluster.StartMode()` and `Cluster.MarkEstablished()`: the
+  `skoed_start_mode` key of the stable store (§ 2.4).
 * `Cluster.ReadIndex`, `Cluster.FetchReadIndex`,
   `Cluster.AppliedThrough`, `Cluster.SubscribersCurrent`,
   `Cluster.OnApplyDone(fn func())` (sets `afterNotify` on the current
@@ -672,7 +791,7 @@ A `readinessTracker` built in `main` right after `cluster.New`:
 ```
 type readinessTracker struct {
     start          time.Time            // process start
-    mode           startMode            // bootstrap | withRaftState | joining
+    mode           startMode            // bootstrap | established | joining (Cluster.StartMode)
     fetchReadIndex func(context.Context) (uint64, error) // Cluster.FetchReadIndex
     appliedThrough func(uint64) bool    // Cluster.AppliedThrough
     current        func() bool          // Cluster.SubscribersCurrent
@@ -704,10 +823,12 @@ It is called:
   rebuild runs inside `onApply`, R2 is false at that moment and the
   check after `notified.Store` decides;
 * every second by `run`, started before `Boot` and stopped once the
-  node is ready. `run` first calls `fetchReadIndex` (3-second timeout)
-  while T is 0 and the mode is not `bootstrap`, stores the result in
-  `readIndex`, then calls `check`. The 20-second and 60-second bounds
-  are evaluated there too.
+  node is ready. While T is 0 and the mode is not bootstrap, and no
+  fetch is running, `run` starts one in its own goroutine
+  (`fetchReadIndex`, 3-second timeout), which stores the result in
+  `readIndex` and calls `check`. `run` itself never waits for the
+  fetch: it calls `check` on every tick, so the 20-second and 60-second
+  bounds are evaluated on time even when the leader's barrier is slow.
 
 The engine is read with `App.GetFilterEng`, under R2, so it is the
 engine built for the configuration in the store.
@@ -722,14 +843,15 @@ Standard logger, as the other `dns:` lines:
 dns: starting: refusing DNS queries until the lists are loaded
 dns: no read index from the leader 20 s after start, answering from the local state (applied index 1834)
 dns: blocklist "extra" not loaded after 60 s, answering without it
-dns: joining: no read index from the leader for 60 s, still refusing DNS queries
+dns: joining: read index from the leader not reached for 60 s, still refusing DNS queries
 dns: ready: answering DNS queries 12.4 s after start (5 blocklists loaded, 1 not loaded: extra; 248 queries refused while starting)
 ```
 
 The first line is logged when the plain listeners are bound (§ 4.2).
 The second is logged once, when R3 holds through the bound and not
 through T. The third is logged once per list whose wait ends. The
-fourth is logged every 60 s while a joining node has no T (OQ-4). The
+fourth is logged every 60 s while a `joining` node has not reached T
+(OQ-4, OQ-13). The
 last is the "node logs when it starts answering" of the UoR decision of
 2026-11-27 (FS-DnsStartupStateVisible). The time is measured from
 `readinessTracker.start`.
@@ -825,13 +947,14 @@ only new shared parts.
   still on the previous version answers at once after a restart, as
   today.
 * An upgraded node whose leader runs the previous version gets 404 from
-  the read-index endpoint, so it has no T: with Raft state, it answers
-  after the 20-second bound; a joining node refuses until the leader
+  the read-index endpoint, so it has no T: an `established` node
+  answers after the 20-second bound; a joining node refuses until the leader
   runs this version (OQ-4 applies). Joining a node during a rolling
   upgrade is not expected.
 * `applied_index`: the first start after the upgrade finds no key, so
   it restores the snapshot as today; the key is written from the first
-  apply on. A downgraded node ignores the key and restores its snapshot
+  apply on. `skoed_start_mode`: the first start after the upgrade finds
+  Raft state and no key, so the node is `established` (§ 2.4). A downgraded node ignores the key and restores its snapshot
   as today. A snapshot taken by an upgraded node carries the key; a
   node of the previous version that restores it ignores it.
 * The status read on an upgraded node shows `dns_state` for itself and
@@ -883,8 +1006,8 @@ not reached, the log entries between `fsm.applied` and T.
 ## 9. Failure modes and limitations
 
 * **The leader is reachable over Raft but not over the peer API**
-  (firewall, wrong `peer_api_address`). A node with Raft state answers
-  after 20 s from its local state; a joining node refuses (OQ-4). The
+  (firewall, wrong `peer_api_address`). An `established` node answers
+  after 20 s from its local state; a `joining` node refuses (OQ-4). The
   peer API is already needed for list copies (`blocklistsync`).
 * **No leader within 20 s on a restart.** The node answers from the
   state it had applied when it stopped (§ 2.3). Entries committed while
@@ -898,19 +1021,33 @@ not reached, the log entries between `fsm.applied` and T.
   a leader is reachable. No wait.
 * **A joining node admitted by the leader that loses it** before it has
   applied T refuses until a leader is reachable again (OQ-4).
+* **A joining node restarted before it reached T** (OOM kill, service
+  restart, crash during the snapshot transfer). It has Raft files on
+  disk but its `skoed_start_mode` is still `joining`, so it waits for T
+  without a bound instead of answering from an empty or partial store
+  after 20 s (§ 2.4). If the leader had added it, it catches up and
+  becomes ready; if not, it is not in the Raft configuration and refuses
+  until an administrator acts (OQ-13). A failed write of
+  `established` leaves a ready node `joining` at its next start: it
+  then needs a leader once more.
 * **A crash between a snapshot install and its restore**: the node
   starts from the snapshot, as today (§ 2.3), and R3 then needs the
-  leader or the 20-second bound.
-* **The bbolt copy in a snapshot.** `snapshot.Persist` copies the bbolt
-  file with `io.Copy`, in the snapshot goroutine, while the FSM keeps
-  applying (hashicorp/raft snapshot.go:70-72, 191). The copy can hold
-  transactions after the snapshot index; with `applied_index`, they are
-  skipped after a restore instead of applied again. Whether such a copy
-  is always a consistent bbolt file is an existing question, not
-  changed here.
+  leader, or the 20-second bound for an `established` node.
+* **The bbolt copy in a snapshot** (OQ-12). `fsm.Snapshot` returns at
+  once and `snapshot.Persist` copies the live bbolt file with `os.Open`
+  and `io.Copy`, with no read transaction, in the snapshot goroutine,
+  while the FSM keeps applying (hashicorp/raft snapshot.go:70-72, 191;
+  skoed fsm.go:53-55, 121-137 on e59b69b; the comment that `Persist`
+  runs while Raft holds the FSM lock is wrong). The copy can mix pages
+  written before and after a transaction. This design relies on the
+  copy more than today: a rejoining node starts from it, and
+  `fsm.Restore` trusts its `applied_index` to skip entries.
 * **Encrypted transports before `Boot`.** DoH, DoT, DoH3 and DNSCrypt
-  are bound by `Boot` (§ 4.2): queries sent to them before get no
-  response (connection refused), and REFUSED after.
+  are bound by `Boot` (§ 4.2): their clients get no response
+  (connection refused) from the process start to `Boot`, then REFUSED
+  until ready. For these transports this departs from
+  FS-DnsStartupRefusesUntilReady, which allows no response only while
+  the process is down (OQ-3).
 * **A list lost while running** (copy deleted from disk, failed
   refresh) is not a readiness matter (non-goal).
 * **Refusing is not forwarding**: clients with a single configured
@@ -967,14 +1104,18 @@ send order and checks:
 | FS-DnsStartupRefusesUntilReady | Background; stream to a follower; `StopNode`, then start the process | § 11.1 from the exit |
 | FS-DnsStartupFilteredAfterKill | as above with `KillNode` then `startProcess` (the harness plays the service manager) | § 11.1 from the kill |
 | FS-DnsStartupFilteredAfterRejoin | `RejoinWiped` on a follower, as in T8; list size per OQ-10 | § 11.1 from the start; first NXDOMAIN within 30 s of the join |
-| FS-DnsStartupAllRulesApplyFromFirstAnswer | allowlist entry and local DNS entry added, the follower converged on them; before the stop, the test reads the follower's Raft indexes and fails unless its latest snapshot index is below the index of both entries; a fake upstream answers `safe.tracker.example.com` with 203.0.113.20 and records the names it receives; `StopNode`, start | first non-REFUSED answers carry 203.0.113.20 and 192.168.1.10; the fake upstream never sees `nas.home.arpa` |
+| FS-DnsStartupAllRulesApplyFromFirstAnswer | allowlist entry and local DNS entry added, the follower converged on them; before the two entries, 100 custom-rule writes (`commitCustomRuleWrites`) and a wait until the follower has a snapshot index above 0; after the two entries and before the stop, the test reads the follower's Raft indexes and fails unless the snapshot index is above 0 and below the index of both entries; after the stop, it reads the snapshot index again from `raft/snapshots/*/meta.json` in the follower's data dir and applies the same check; a fake upstream answers `safe.tracker.example.com` with 203.0.113.20 and records the names it receives; `StopNode`, start | first non-REFUSED answers carry 203.0.113.20 and 192.168.1.10; the fake upstream never sees `nas.home.arpa` |
 | FS-DnsStartupMissingListDoesNotBlockForever | "extra" created while every node is up, the follower converged on it; the follower is stopped, its `blocklists/extra.list` removed, the two other nodes stopped, the list server answers 503; the follower is started alone | ready within 90 s; NXDOMAIN for `tracker.example.com`; `content_status: "missing"` for "extra"; `dns_state: "ready"` for the follower's entry |
-| FS-DnsStartupWholeClusterRestart | list server answers 503; "ads" is created after the latest snapshot of every node (checked with the Raft indexes of each node before the kill, as above); streams to each node; runs of OQ-11 | § 11.1 on each node; NXDOMAIN within 30 s on each |
+| FS-DnsStartupWholeClusterRestart | list server answers 503; 100 custom-rule writes and a wait until every node has a snapshot index above 0, then "ads" is created; each node's snapshot index is checked above 0 and below the index of "ads" before the kill (Raft indexes) and after it (`meta.json`), as above; streams to each node; runs of OQ-11 | § 11.1 on each node; NXDOMAIN within 30 s on each |
 | FS-DnsStartupStateVisible | setup of FS-DnsStartupMissingListDoesNotBlockForever, with the stream | at 10 s after the start: `dns_state: "starting"` on the follower's entry and REFUSED on the stream; once the stream gets NXDOMAIN, `dns_state: "ready"` within 5 s; the "dns: ready" line is in the log |
 
 The snapshot checks make the outcome independent of snapshot timing:
-without them, a snapshot taken after the entries would let the test
-pass with the restore of § 1.2 still on.
+without a snapshot (index 0), nothing is restored at start even today,
+and a snapshot taken after the entries (before the stop, or between the
+read through the API and the stop, which the second read from
+`meta.json` catches) would let the test pass with the restore of § 1.2 still
+on. The wait for a first snapshot takes 30 to 60 s
+(`SnapshotInterval`), which these two tests add to their run time.
 
 The test of FS-DnsStartupMissingListDoesNotBlockForever removes the
 copy from the data dir instead of cutting the follower's access to the
@@ -988,8 +1129,22 @@ Unit tests in `internal/cluster`, with `raft.NewInmemTransport`:
   being installed and heartbeats arrive, after each batch but the last
   of a catch-up, and on a new leader before its barrier commits;
 * `fsm.Apply` skips entries at or below `applied_index` and calls no
-  subscriber for them; the start-time decision of § 2.3 for I absent,
-  I < S and I ≥ S; `ResetRaftForJoin` clears the key;
+  subscriber for them, and `applied` and `notified` do not go down when
+  Raft sends the skipped entries again;
+* the start-time decision of § 2.3, one case per branch: no Raft state
+  with the keys present (keys cleared), keys absent, history check
+  failed (a `skoed.db` from another Raft history), I ≥ S, I < S with
+  only barriers and configuration entries in (I, S], I < S with a
+  command in (I, S], no snapshot; `ResetRaftForJoin` clears the keys;
+* a failed command advances `applied_index` in its own transaction;
+* `skoed_start_mode`: a new node starts `joining`; a node with Raft
+  files and no key (previous version) starts `established`; a joining
+  node stopped after `cluster.New` and before it reached T starts again
+  `joining` (no 20-second bound); `MarkEstablished` is called when R3
+  holds through T and not through the bound;
+* `ReadIndex` returns an error after 2 s when the FSM goroutine is busy
+  (a blocking `onApply`), and the tracker evaluates the 20-second bound
+  during that wait;
 * the byte comparison of § 3.4 (in `internal/dns`).
 
 **Existing tests to update** (test phase of this feature). With this
@@ -1083,7 +1238,11 @@ Recommendation: A.
   which allows no response only while the process is down.
 * B. Right after the node configuration is read, with only the refusal
   path; `Boot` installs the handler (§ 4.2). The plain transports
-  refuse from then on; the encrypted ones are still bound by `Boot`.
+  refuse from then on. The encrypted ones are still bound by `Boot`, so
+  DoH, DoT, DoH3 and DNSCrypt clients get no response from the process
+  start to `Boot`: for those transports, B also departs from
+  FS-DnsStartupRefusesUntilReady (§ 9). Binding them early would need
+  their certificates and keys before the replicated state is read.
 
 Recommendation: B.
 
@@ -1181,3 +1340,42 @@ cover "whether or not a leader has been elected"?**
 * C. Only the run with a leader.
 
 Recommendation: A.
+
+**OQ-12 — Is the bbolt copy in a snapshot made consistent in this
+feature?** (§ 9)
+`snapshot.Persist` copies the live bbolt file with no read transaction
+while the FSM keeps applying. A rejoining node starts from that copy,
+and `fsm.Restore` trusts its `applied_index` (§ 2.3).
+* A. Fix it in this feature: `fsm.Snapshot`, which runs on the FSM
+  goroutine, opens a bbolt read transaction; `Persist` writes the copy
+  with `tx.WriteTo` and `Release` ends the transaction. The copy is then
+  the state at the snapshot index, with the matching `applied_index`.
+  Trade-off: a read transaction open during the copy blocks bbolt from
+  growing its memory map, so a write that needs the file to grow waits
+  for the copy to end (the store holds the configuration, not the list
+  contents, so the copy is small).
+* B. A separate fix, merged before this feature, with its own decision
+  record and test.
+* C. Leave it as an existing issue.
+
+Recommendation: A, as the first slice of the implementation, since the
+skip logic of § 2.3 depends on it.
+
+**OQ-13 — Does a joining node restarted before it was added to the
+cluster retry its join?** (§ 2.4, § 9)
+`runDaemon` sends the join request only when no Raft file exists
+(main.go:180), so a node stopped between `cluster.New` and a successful
+`AddVoter` never asks again, today as with this spec. With this spec it
+refuses and logs every 60 s instead of answering from an empty store.
+* A. No retry: document that such a node must be wiped and given a new
+  join token, and name it in the log line.
+* B. Retry the join at start while `skoed_start_mode` is `joining` and
+  a token is configured. The token may already be consumed (the leader
+  marks it before `AddVoter`), so the leader's join endpoint would also
+  need to accept a node that is already a member with the same ID and
+  address, and a rejected join must not end the process
+  (`log.Fatalf`, main.go:180-186) or the service manager restarts it in
+  a loop.
+
+Recommendation: A in this feature, with B added to `TODO.md` as a
+separate item.

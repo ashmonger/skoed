@@ -51,16 +51,17 @@
 
 | Order | Step | Outcome | Depends on | FSIDs | TSIDs | Acceptance tests | Status |
 |-------|------|---------|-----------|-------|-------|-----------------|--------|
-| 1 | Technical spec validation | UoR validates TS-DnsStartupReadiness and answers its 11 open questions (TS § 12) | Functional spec validated | all 7 FS-DnsStartup* | TS-DnsStartupReadiness | — | Awaiting UoR |
+| 1 | Technical spec validation | UoR validates TS-DnsStartupReadiness and answers its 13 open questions (TS § 12) | Functional spec validated | all 7 FS-DnsStartup* | TS-DnsStartupReadiness | — | Awaiting UoR |
 | 2 | Acceptance tests | One test file covering the 7 FSIDs (TS § 11); existing tests that wait for any DNS answer after a restart wait for an answer other than REFUSED; UoR validates them | Step 1 | all 7 FS-DnsStartup* | TS-DnsStartupReadiness | tests/acceptance/dns_startup_readiness_test.go | Planned |
 | 3 | Implementation | `Readiness` gate in the UDP and TCP readers and in front of the other transports, plain listeners bound before the start, `applied_index` in the store and the skipped start-time restore, the leader read index, `fsm.notified` and `Cluster.SubscribersCurrent`, `Engine.MissingContent`, readiness tracker with the 20 s and 60 s bounds, log lines, `dns_state` in the cluster status and `cluster/self`; acceptance tests green, refactoring phase done | Step 2 | all 7 FS-DnsStartup* | TS-DnsStartupReadiness | tests/acceptance/dns_startup_readiness_test.go | Planned |
 | 4 | Demo note | Bench run of FS-DnsStartupFilteredAfterRejoin with 2.8M domains on 2 cores / 2 GB (per OQ-10), implemented and not implemented scope, limitations; UoR validates | Step 3 | all 7 FS-DnsStartup* | TS-DnsStartupReadiness | — | Planned |
 
 - Critical path: the two prerequisite branches merged → technical spec validation → acceptance tests → implementation → demo note
 - Owners: implementation by agents on the feature branch; validations by the UoR
-- Blockers: the 11 open questions of TS § 12
+- Blockers: the 13 open questions of TS § 12
 - Risks:
   - A restarted node that gets no read index from the leader within 20 s answers from the state it had when it stopped, without the entries committed while it was down (TS § 9).
+  - The start-time state and a rejoining node depend on the bbolt copy in a snapshot, made today without a read transaction (TS § 9). Response: OQ-12.
   - A joining node that resolves names only through itself cannot reach a leader given as a host name while it refuses (TS § 7.3). Response: OQ-5.
 
 ---
